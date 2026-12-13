@@ -12,6 +12,7 @@ import {
 import {
   CENTER_PROTOCOL_VERSION,
   type CatalogAgentInput,
+  type CenterServiceRecord,
   type CenterTaskRecord,
   type WssEnvelope,
 } from "../../../../federation-center/server/src/types.ts";
@@ -91,9 +92,14 @@ async function centerHttpJson<T>(
   return { status: res.status, data };
 }
 
-export function createUnixSocketDispatcher(paths: ApidPaths): LocalTaskDispatcher {
+export function createUnixSocketDispatcher(
+  paths: ApidPaths,
+  getOwnHubId?: () => string | undefined,
+): LocalTaskDispatcher {
   return {
     async dispatch(params) {
+      const ownHubId = getOwnHubId?.();
+      const isSameHub = Boolean(ownHubId && params.sourceHubId === ownHubId);
       const resp = await requestGatewayOverUnixSocket<{
         task?: {
           state: string;
@@ -106,7 +112,7 @@ export function createUnixSocketDispatcher(paths: ApidPaths): LocalTaskDispatche
       }>(paths.gatewaySocketPath, "POST", "/v1/service/invoke", {
         serviceId: params.serviceSlug,
         callerAid: `hub:${params.sourceHubId}`,
-        callerScope: "federated",
+        callerScope: isSameHub ? "trusted" : "federated",
         idempotencyKey: `center:${params.taskId}:${params.idempotencyKey}`,
         traceHeader: {
           traceId: params.taskId,
@@ -183,7 +189,8 @@ export class FederationCenterHubClient {
     db.close();
     this.keys = loadOrCreateKeyMaterial(this.paths, identity?.aid);
     this.binding = loadCenterBinding(this.paths);
-    this.dispatcher = options?.dispatcher ?? createUnixSocketDispatcher(this.paths);
+    this.dispatcher =
+      options?.dispatcher ?? createUnixSocketDispatcher(this.paths, () => this.binding?.hubId);
     this.loadProcessedTaskIds();
   }
 
@@ -388,7 +395,7 @@ export class FederationCenterHubClient {
       agent: { agent_id: string; display_name: string; description: string; external_aid: string };
       hub_name: string;
       hub_online: boolean;
-      services: Array<{ service_id: string; service_slug: string; name: string; description: string; tags: string[] }>;
+      services: CenterServiceRecord[];
     }>;
   }> {
     const cfg = this.requireBinding();
@@ -402,13 +409,45 @@ export class FederationCenterHubClient {
         agent: { agent_id: string; display_name: string; description: string; external_aid: string };
         hub_name: string;
         hub_online: boolean;
-        services: Array<{ service_id: string; service_slug: string; name: string; description: string; tags: string[] }>;
+        services: CenterServiceRecord[];
       }>;
     }>(cfg.centerUrl, `/v1/agents?${qs.toString()}`);
     if (resp.status !== 200) {
       throw new Error(`发现服务失败 (HTTP ${resp.status})`);
     }
     return resp.data;
+  }
+
+  async getPublicService(
+    serviceId: string,
+  ): Promise<CenterServiceRecord & { agent_visibility?: string }> {
+    const cfg = this.requireBinding();
+    const resp = await centerHttpJson<
+      (CenterServiceRecord & { agent_visibility?: string }) & {
+        error?: { code: string; message: string };
+      }
+    >(cfg.centerUrl, `/v1/services/${encodeURIComponent(serviceId)}`);
+    if (resp.status !== 200 || !resp.data.service_id) {
+      throw new Error(resp.data.error?.message ?? `查询公网服务详情失败 (HTTP ${resp.status})`);
+    }
+    return resp.data;
+  }
+
+  async cancelTask(taskId: string): Promise<{ task: CenterTaskRecord; updated: boolean }> {
+    const cfg = this.requireBinding();
+    const token = await this.ensureApiToken();
+    const resp = await centerHttpJson<{
+      task?: CenterTaskRecord;
+      updated?: boolean;
+      error?: { code: string; message: string };
+    }>(cfg.centerUrl, `/v1/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: "POST",
+      token,
+    });
+    if (resp.status !== 200 || !resp.data.task) {
+      throw new Error(resp.data.error?.message ?? `取消跨 Hub 任务失败 (HTTP ${resp.status})`);
+    }
+    return { task: resp.data.task, updated: Boolean(resp.data.updated) };
   }
 
   async submitTask(params: {
@@ -609,18 +648,21 @@ export class FederationCenterHubClient {
     });
   }
 
-  private buildCatalogFromLocalDb(): CatalogAgentInput[] {
+  buildCatalogFromLocalDb(): CatalogAgentInput[] {
     const db = new ApidDatabase(this.paths.dbPath);
     try {
       const identity = db.getPrimaryIdentity();
       if (!identity) return [];
+      // 仅同步允许联邦/公开访问的服务，严禁将 private_trust_only 私有服务泄露到公网目录
       const published = db
         .listServices()
-        .filter((s) => s.lifecycleState === "published" && s.acceptingTasks);
+        .filter(
+          (s) =>
+            s.lifecycleState === "published" &&
+            s.acceptingTasks &&
+            (s.manifest.visibility === "federated" || s.manifest.visibility === "public_directory"),
+        );
       if (published.length === 0) return [];
-      const hasPublic = published.some(
-        (s) => s.manifest.visibility === "public_directory" || s.manifest.visibility === "federated",
-      );
       return [
         {
           external_aid: identity.aid,
@@ -628,7 +670,7 @@ export class FederationCenterHubClient {
           description: identity.headline || identity.bio,
           tags: identity.domains,
           languages: identity.languages,
-          visibility: hasPublic ? "public" : "private",
+          visibility: "public",
           services: published.map((s) => ({
             service_slug: s.serviceId,
             name: s.manifest.name,

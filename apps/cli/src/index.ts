@@ -33,6 +33,11 @@ import { exportPublicProfileBundle } from "../../../packages/profile-renderer/sr
 import { FederationCenterHubClient } from "../../../packages/network-drivers/federation-center/src/index.ts";
 import { requestGatewayOverUnixSocket } from "../../daemon/src/server.ts";
 import { startLocalWebServer } from "../../local-web/src/server.ts";
+import {
+  buildMcpSnippets,
+  installMcpForTargets,
+  type McpInstallTarget,
+} from "./mcp-installer.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../../..");
@@ -89,6 +94,8 @@ function printHelp(): void {
   apid center connect                                   建立出站 WSS 长连接并持续接收跨网络任务
   apid center discover [--q <关键词>] [--tag <标签>]    搜索公网联邦中心的公开 Agent 与服务
   apid center invoke --service-id <uuid> --input <json> 向公网联邦中心提交跨 Hub 任务并等待结果
+  apid mcp install <pi|dsh|hermes|all>                  为本机日常 Agent 备份并挂载 apid MCP Server
+  apid mcp print                                        打印适用于三方 Agent 的通用 MCP JSON/YAML 配置
   apid start [--simulated]                              后台启动 Unix Socket 单闸门守护进程
   apid web [--port 18520]                               启动仅限 127.0.0.1 访问的 4 页本地 Web 控制台
   apid stop                                             停止后台守护进程
@@ -634,6 +641,59 @@ async function main(): Promise<void> {
       return;
     }
     throw new Error(`未知 center 子命令：${sub ?? ""}`);
+  }
+
+  if (cmd === "mcp") {
+    const paths = getApidPaths();
+    const mcpServerEntry = join(REPO_ROOT, "apps/mcp-server/src/index.ts");
+    const opts = {
+      nodePath: process.execPath,
+      mcpServerEntry,
+      apidHome: paths.root,
+    };
+
+    if (sub === "print") {
+      const snippets = buildMcpSnippets(opts);
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            apidHome: paths.root,
+            nodePath: process.execPath,
+            mcpServerEntry,
+            ...snippets,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    if (sub === "install") {
+      const target = (arg3 ?? "all") as McpInstallTarget;
+      if (!["pi", "dsh", "hermes", "all"].includes(target)) {
+        throw new Error(`不支持的 MCP 安装目标：${target}（支持 pi / dsh / hermes / all）`);
+      }
+      const results = installMcpForTargets(target, opts);
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            target,
+            apidHome: paths.root,
+            nodePath: process.execPath,
+            mcpServerEntry,
+            results,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    throw new Error(`未知 mcp 子命令：${sub ?? ""}（支持 install / print）`);
   }
 
   if (cmd === "federation") {

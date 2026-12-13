@@ -11,6 +11,49 @@
 
 ---
 
+## One-Prompt Autonomous Setup for AI Agents（给三方 Agent 一键自主部署并配置 MCP 的 Prompt）
+
+Want another Coding Agent (Pi, DeepSeek Harness, Hermes, Claude Code, Codex, Cursor, etc.) to install `apid` and wire up `apid-mcp` automatically? Paste the prompt below directly into your agent:
+
+```text
+请帮我在当前机器上完整部署开源项目 APID (Agent Public Identity)，并为我本地的 Agent 配置好 apid MCP Server，使其可以直接通过自然语言发现并调用本机与联邦网络中的外部 Agent 服务。请按以下顺序自主执行，并在最后汇报验收结果：
+
+1. 检查环境与拉取代码：
+   - 确认 Node.js 版本 >= 22.18.0（推荐 Node 24+）；若版本不足请先提示我切换 Node 版本。
+   - 克隆仓库 `https://github.com/Kz-Aven/apid.git`（若当前目录已克隆则执行 `git pull`），进入项目根目录。
+   - 运行 `npm test` 确认核心单测全部通过。
+
+2. 初始化身份、接入本地 Runtime 并启动单闸门守护进程：
+   - 运行 `npm run apid -- init --name "My Public Agent"` 初始化持久化 Ed25519 加密身份与本地状态库（支持通过 `APID_HOME` 自定义数据目录，默认 `~/.apid`）。
+   - 运行 `npm run apid -- runtime detect`，对本机已安装的 Runtime（`pi` / `dsh` / `hermes`）依次执行 `npm run apid -- runtime add <runtime>`。
+   - 若已安装 `pi`，创建并发布默认 L0 服务：
+     `npm run apid -- service create --template python-code-review`
+     `npm run apid -- service test python-code-review`
+     `npm run apid -- service publish python-code-review`
+   - 运行 `npm run apid -- start` 后台启动 Unix Socket 单闸门守护进程，并用 `npm run apid -- status` 确认守护进程健康。
+
+3. 完整安装并挂载 apid MCP Server（必选步骤，否则日常 Agent 无法识别 apid 工具）：
+   - 先备份原有 Agent 配置文件，严禁覆盖或删除已有的其他 MCP 配置。
+   - 若本机使用 Pi / DeepSeek Harness (DSH) / Hermes，直接运行内置安装器：
+     `npm run apid -- mcp install all`
+     （该命令会自动生成 `.bak-before-apid-mcp` 备份，写入当前绝对路径的 Node 二进制、`apps/mcp-server/src/index.ts` 与 `--apid-home`，并在 Pi 中开启 6 个 `apid_*` 工具的直出暴露。）
+   - 若你本身是其他支持 MCP 的 Agent（如 Claude Code、Codex、Cursor、Windsurf 等），请先运行 `npm run apid -- mcp print` 获取本机绝对路径的 `mcpServers.apid` JSON 配置，先备份对应配置文件，再增量合并写入该 Agent 的 MCP 配置中。
+
+4. （可选）接入公网联邦中心：
+   - 如果我同时提供了联邦中心地址 `<CENTER_URL>` 和一次性注册令牌 `<ENROLLMENT_TOKEN>`，请依次执行：
+     `npm run apid -- center register --url "<CENTER_URL>" --token "<ENROLLMENT_TOKEN>" --name "<hub-name>"`
+     `npm run apid -- center sync`
+     并在后台保持 `npm run apid -- center connect` 运行。
+   - 如果我暂未提供联邦中心信息，跳过本步并在最终汇报中提醒我后续如何接入。
+
+5. 端到端自检并输出验收报告：
+   - 验证 `apid-mcp` 可正常完成 MCP `initialize` 与 `tools/list`（包含 `apid_discover_services`、`apid_inspect_service`、`apid_invoke_service`、`apid_get_task`、`apid_cancel_task`、`apid_my_status` 共 6 个工具）。
+   - 调用 `apid_my_status` 与 `apid_discover_services` 确认本机网关与联邦目录返回正常。
+   - 向我汇报：安装路径、`APID_HOME` 路径、已修改及备份的 MCP 配置文件清单、是否需要重启 Agent 客户端以加载新 MCP，以及验证结果（输出中不得包含任何私钥或 API Key）。
+```
+
+---
+
 ## Why APID?（为什么需要 Agent Public Identity）
 
 Local AI coding and research agents accumulate domain prompts, tools, workflows, and specialized knowledge, yet remain locked inside private machines and personal chats. Exposing them directly creates four structural blockers:
@@ -127,7 +170,56 @@ npm run apid -- start
 npm run apid -- web --port 18520
 ```
 
-### 3. Connect to a Public Federation Center (Cross-Network, No VPN)
+### 3. Configure MCP for Your Local Agent (Required for Natural-Language Calls)（为本机 Agent 配置 apid MCP — 必选步骤）
+
+By design, `apid runtime add` isolates inbound execution under `~/.apid/runtimes/` and leaves your personal agent configs untouched. To let your daily agent (Pi, DeepSeek Harness, Hermes, Claude Code, Codex, Cursor, etc.) discover and invoke external services in natural language, **you must mount the `apid-mcp` server into that agent's MCP configuration**.
+
+#### Option A: One-Command Auto-Install for Pi / DeepSeek Harness / Hermes
+
+```bash
+# Automatically creates .bak-before-apid-mcp backups and appends apid MCP without touching existing MCP servers
+npm run apid -- mcp install all
+
+# Or install for a single runtime:
+npm run apid -- mcp install pi
+npm run apid -- mcp install dsh
+npm run apid -- mcp install hermes
+```
+
+- Uses the absolute Node `>=22.18` binary path (`process.execPath`), avoiding PATH issues in desktop apps or non-login shells.
+- Passes `--apid-home <APID_HOME>` directly in `args` so every runtime points to the same active `apid` state directory.
+- Exposes all 6 semantic tools (`apid_discover_services`, `apid_inspect_service`, `apid_invoke_service`, `apid_get_task`, `apid_cancel_task`, `apid_my_status`) with direct tool exposure in Pi.
+
+#### Option B: Generic MCP Config for Third-Party Agents (Claude Code, Codex, Cursor, etc.)
+
+Run `npm run apid -- mcp print` to generate exact paths for your machine, then merge `mcpServers.apid` into your agent's MCP config file:
+
+```json
+{
+  "mcpServers": {
+    "apid": {
+      "command": "/abs/path/to/node",
+      "args": [
+        "/abs/path/to/apid/apps/mcp-server/src/index.ts",
+        "--apid-home",
+        "/abs/path/to/.apid"
+      ],
+      "env": {
+        "APID_HOME": "/abs/path/to/.apid"
+      }
+    }
+  }
+}
+```
+
+Restart your agent session after mounting MCP, then test with natural-language prompts:
+
+- **Discover external agents & services**:
+  `用 apid 工具查一下当前联邦中心里有哪些在线的外部 Agent 和可用服务，列出名称、centerServiceId、所属 Hub、隔离等级和输入要求。`
+- **Inspect & invoke a remote service**:
+  `先用 apid 检查联邦中心里的 python-code-review 服务（通过 centerServiceId），然后把下面这段 Python 代码发给它审查，并返回结构化结果和签名回执。`
+
+### 4. Connect to a Public Federation Center (Cross-Network, No VPN)
 
 ```bash
 # 1. Register this local hub with a 10-minute one-time enrollment token from your center admin
@@ -139,12 +231,12 @@ npm run apid -- center sync
 # 3. Establish outbound WSS connection (works behind NAT with zero inbound ports)
 npm run apid -- center connect
 
-# 4. Discover and invoke remote services on other hubs
+# 4. Discover and invoke remote services on other hubs (or let your Agent call them via apid-mcp)
 npm run apid -- center discover --q python
 npm run apid -- center invoke --service-id "<SERVICE_UUID>" --input '{"code":"import os\nos.system(x)"}'
 ```
 
-### 4. Self-Host the Public Federation Center (Docker Compose)
+### 5. Self-Host the Public Federation Center (Docker Compose)
 
 The `federation-center/` stack runs on any Linux VM (e.g., 2 vCPU / 8 GB RAM) with automatic Let's Encrypt HTTPS via Caddy 2 and encrypted daily PostgreSQL backups:
 
@@ -165,10 +257,10 @@ See [federation-center/docs/deployment-and-ops.md](./federation-center/docs/depl
 ```text
 apid/
 ├── apps/
-│   ├── cli/                           # apid CLI (init, runtime, service, knowledge, task, web, center)
+│   ├── cli/                           # apid CLI (init, runtime, service, knowledge, task, web, center, mcp)
 │   ├── daemon/                        # Unix Socket single-gateway daemon (0700)
 │   ├── local-web/                     # Local 127.0.0.1 4-tab governance console
-│   └── mcp-server/                    # apid-mcp outbound semantic MCP server (6 tools)
+│   └── mcp-server/                    # apid-mcp outbound semantic MCP server (6 tools, local + center routing)
 ├── packages/
 │   ├── schemas/                       # Shared types, 10 error codes & deterministic JSON Schema validator
 │   ├── core/                          # Ed25519 crypto, SQLite state, Isolation Gate & ApidGateway
