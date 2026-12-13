@@ -1,0 +1,25 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "APID Federation Center API",
+    "version": "1.0.0",
+    "description": "Public registration, discovery and WSS task routing service for Agent Public Identity (APID) hubs."
+  },
+  "paths": {
+    "/healthz": { "get": { "summary": "Liveness probe", "responses": { "200": { "description": "OK" } } } },
+    "/readyz": { "get": { "summary": "Readiness probe (DB & migrations)", "responses": { "200": { "description": "Ready" }, "503": { "description": "Not Ready" } } } },
+    "/v1/admin/login": { "post": { "summary": "Admin login (HttpOnly session cookie + CSRF token)", "responses": { "200": { "description": "Authenticated" }, "401": { "description": "Invalid credentials" } } } },
+    "/v1/admin/enrollments": { "post": { "summary": "Create 10-minute one-time hub enrollment token", "responses": { "201": { "description": "Enrollment created" } } } },
+    "/v1/admin/hubs/{id}/revoke": { "post": { "summary": "Revoke hub credentials and close active WSS session", "responses": { "200": { "description": "Revoked" } } } },
+    "/v1/hubs/register": { "post": { "summary": "Register hub with one-time enrollment token and Ed25519 public key", "responses": { "201": { "description": "Hub registered" } } } },
+    "/v1/hubs/challenge": { "post": { "summary": "Issue short-lived challenge nonce bound to hub_id and domain", "responses": { "200": { "description": "Challenge issued" } } } },
+    "/v1/hubs/session": { "post": { "summary": "Verify Ed25519 challenge signature and issue API token + one-time WSS ticket", "responses": { "200": { "description": "Tokens issued" } } } },
+    "/v1/hubs/connect": { "get": { "summary": "Upgrade to WSS with Authorization: Bearer <wss_ticket>", "responses": { "101": { "description": "Switching Protocols" } } } },
+    "/v1/hubs/me/catalog": { "put": { "summary": "Atomically sync hub public catalog with monotonic revision", "responses": { "200": { "description": "Synced" }, "409": { "description": "Stale revision" } } } },
+    "/v1/agents": { "get": { "summary": "Search public agent directory with pagination", "responses": { "200": { "description": "Paged public agents" } } } },
+    "/v1/services/{id}": { "get": { "summary": "Get public service manifest and schemas", "responses": { "200": { "description": "Service detail" } } } },
+    "/v1/tasks": { "post": { "summary": "Submit cross-hub task with idempotency_key", "responses": { "201": { "description": "Task queued or dispatched" } } } },
+    "/v1/tasks/{id}": { "get": { "summary": "Query task status/result (participants or authorized admin metadata)", "responses": { "200": { "description": "Task detail" } } } },
+    "/v1/tasks/{id}/cancel": { "post": { "summary": "Best-effort cancel task by source hub", "responses": { "200": { "description": "Cancelled or cancel dispatched" } } } }
+  }
+}

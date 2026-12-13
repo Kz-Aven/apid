@@ -1,0 +1,24 @@
+{
+  "name": "agent-public-identity",
+  "version": "0.2.0",
+  "description": "Agent Public Identity (apid) — 私有 Agent 的公开身份证、简历名片与受控服务网关",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "apid": "./apps/cli/src/index.ts",
+    "apid-mcp": "./apps/mcp-server/src/index.ts"
+  },
+  "scripts": {
+    "apid": "node ./apps/cli/src/index.ts",
+    "daemon": "node ./apps/daemon/src/index.ts",
+    "web": "node ./apps/local-web/src/index.ts",
+    "mcp": "node ./apps/mcp-server/src/index.ts",
+    "test": "node --test ./packages/*/test/*.test.ts ./apps/*/test/*.test.ts",
+    "test:center": "node --test ./federation-center/tests/*.test.ts",
+    "eval": "node ./evals/run-evals.ts",
+    "eval:v02": "node ./evals/run-v02-evals.ts",
+    "live-test": "node ./evals/run-live-integration.ts"
+  }
+}

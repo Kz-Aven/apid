@@ -1,0 +1,59 @@
+{
+  "manifest": {
+    "schemaVersion": "0.3",
+    "serviceId": "sandbox-test-runner",
+    "version": 1,
+    "name": "隔离沙箱验收测试",
+    "summary": "在 macOS Seatbelt OS 沙箱（L2）内运行小规模合成用例并返回验收报告。",
+    "tags": ["testing", "sandbox", "python"],
+    "languages": ["zh-CN", "en"],
+    "mode": "sync_or_async",
+    "requiredIsolationTier": "L2",
+    "inputSchema": {
+      "type": "object",
+      "required": ["spec"],
+      "additionalProperties": false,
+      "properties": {
+        "spec": { "type": "string", "minLength": 1, "maxLength": 16384 }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "required": ["summary", "passed"],
+      "additionalProperties": false,
+      "properties": {
+        "summary": { "type": "string" },
+        "passed": { "type": "boolean" }
+      }
+    },
+    "limits": {
+      "maxInputBytes": 20480,
+      "maxOutputBytes": 16384,
+      "timeoutSeconds": 180,
+      "rateLimitPerCallerPerMin": 5
+    },
+    "pricing": {
+      "mode": "free",
+      "amountMinor": 0,
+      "currency": "NONE"
+    },
+    "visibility": "federated"
+  },
+  "localPolicy": {
+    "runtimeBinding": "hermes-isolated",
+    "acceptMode": "auto_trusted_and_federated",
+    "maxConcurrency": 1,
+    "dailyTaskCap": 30,
+    "maxModelCallsPerTask": 5,
+    "maxModelCostMinor": 80,
+    "modelCostCurrency": "USD_CENT",
+    "dailyModelBudgetMinor": 400,
+    "allowOutboundDelegation": false,
+    "maxInboundHopCount": 3,
+    "knowledgePackRefs": [],
+    "redactOutputPatterns": ["sk-[A-Za-z0-9_-]+", "MAGPIE_GATEWAY_KEY"]
+  },
+  "sampleInput": {
+    "spec": "Verify dry-run mode leaves source files untouched and preserves SHA-256."
+  }
+}

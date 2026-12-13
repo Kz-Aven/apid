@@ -1,0 +1,81 @@
+{
+  "manifest": {
+    "schemaVersion": "0.3",
+    "serviceId": "python-code-review",
+    "version": 1,
+    "name": "Python 代码静态审查",
+    "summary": "审查 20KB 以内的 Python 代码片段，输出结构化风险清单与修改建议。",
+    "tags": ["python", "code-review", "static-analysis"],
+    "languages": ["zh-CN", "en"],
+    "mode": "sync_or_async",
+    "requiredIsolationTier": "L0",
+    "inputSchema": {
+      "type": "object",
+      "required": ["code"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "minLength": 1, "maxLength": 20480 },
+        "focus": { "type": "string", "maxLength": 500 }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "required": ["summary", "findings", "severity_counts"],
+      "additionalProperties": false,
+      "properties": {
+        "summary": { "type": "string" },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["severity", "line_hint", "issue", "suggestion"],
+            "properties": {
+              "severity": { "type": "string", "enum": ["high", "medium", "low"] },
+              "line_hint": { "type": "string" },
+              "issue": { "type": "string" },
+              "suggestion": { "type": "string" }
+            }
+          }
+        },
+        "severity_counts": {
+          "type": "object",
+          "required": ["high", "medium", "low"],
+          "properties": {
+            "high": { "type": "integer", "minimum": 0 },
+            "medium": { "type": "integer", "minimum": 0 },
+            "low": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "limits": {
+      "maxInputBytes": 24576,
+      "maxOutputBytes": 32768,
+      "timeoutSeconds": 120,
+      "rateLimitPerCallerPerMin": 10
+    },
+    "pricing": {
+      "mode": "free",
+      "amountMinor": 0,
+      "currency": "NONE"
+    },
+    "visibility": "federated"
+  },
+  "localPolicy": {
+    "runtimeBinding": "pi-isolated",
+    "acceptMode": "auto_trusted_and_federated",
+    "maxConcurrency": 2,
+    "dailyTaskCap": 100,
+    "maxModelCallsPerTask": 3,
+    "maxModelCostMinor": 50,
+    "modelCostCurrency": "USD_CENT",
+    "dailyModelBudgetMinor": 500,
+    "allowOutboundDelegation": false,
+    "maxInboundHopCount": 3,
+    "knowledgePackRefs": [],
+    "redactOutputPatterns": ["sk-[A-Za-z0-9_-]+", "MAGPIE_GATEWAY_KEY"]
+  },
+  "sampleInput": {
+    "code": "import os\ndef run(cmd):\n    try:\n        os.system(cmd)\n    except:\n        pass\n"
+  }
+}

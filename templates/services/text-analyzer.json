@@ -1,0 +1,61 @@
+{
+  "manifest": {
+    "schemaVersion": "0.3",
+    "serviceId": "text-analyzer",
+    "version": 1,
+    "name": "文本结构化分析",
+    "summary": "对提交的纯文本进行字数统计与要点提取，返回确定性结构化结果。",
+    "tags": ["text", "analysis", "research"],
+    "languages": ["zh-CN", "en"],
+    "mode": "sync_or_async",
+    "requiredIsolationTier": "L1",
+    "inputSchema": {
+      "type": "object",
+      "required": ["text"],
+      "additionalProperties": false,
+      "properties": {
+        "text": { "type": "string", "minLength": 1, "maxLength": 16384 }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "required": ["summary", "char_count", "word_count", "key_points"],
+      "additionalProperties": false,
+      "properties": {
+        "summary": { "type": "string" },
+        "char_count": { "type": "integer", "minimum": 0 },
+        "word_count": { "type": "integer", "minimum": 0 },
+        "key_points": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "limits": {
+      "maxInputBytes": 20480,
+      "maxOutputBytes": 16384,
+      "timeoutSeconds": 90,
+      "rateLimitPerCallerPerMin": 10
+    },
+    "pricing": {
+      "mode": "free",
+      "amountMinor": 0,
+      "currency": "NONE"
+    },
+    "visibility": "private_trust_only"
+  },
+  "localPolicy": {
+    "runtimeBinding": "dsh-isolated",
+    "acceptMode": "auto_trusted",
+    "maxConcurrency": 1,
+    "dailyTaskCap": 50,
+    "maxModelCallsPerTask": 3,
+    "maxModelCostMinor": 50,
+    "modelCostCurrency": "USD_CENT",
+    "dailyModelBudgetMinor": 300,
+    "allowOutboundDelegation": false,
+    "maxInboundHopCount": 3,
+    "knowledgePackRefs": [],
+    "redactOutputPatterns": ["sk-[A-Za-z0-9_-]+", "MAGPIE_GATEWAY_KEY"]
+  },
+  "sampleInput": {
+    "text": "Agent Public Identity provides verified identity, structured service manifests and isolated execution."
+  }
+}

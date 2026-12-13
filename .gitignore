@@ -1,0 +1,30 @@
+# Local runtime state & secrets
+.apid/
+.local/
+*.db
+*.db-shm
+*.db-wal
+*.sock
+*.pid
+*.log
+*.key
+*.pem
+
+# Generated outputs & dependencies
+node_modules/
+dist/
+coverage/
+evals/results/
+.DS_Store
+
+# Product & engineering spec drafts (local working docs)
+*Spec*.md
+*Review*.md
+Agent_Public_Identity_Spec*.md
+Agent_Public_Identity_Review*.md
+APID-Federation-GCP-Spec.md
+
+# Local host handoff, personal deployment records & retrospective notes
+HANDOFF.md
+docs/build-retrospective-material.md
+federation-center/docs/gcp-deployment-report.md

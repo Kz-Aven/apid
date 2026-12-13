@@ -1,0 +1,17 @@
+{
+  "name": "apid-federation-center",
+  "version": "1.0.0",
+  "description": "APID Public Federation Center (HTTPS + WSS + PostgreSQL + Caddy)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "dependencies": {
+    "pg": "8.13.1"
+  },
+  "scripts": {
+    "start": "node ./src/index.ts",
+    "migrate": "node ./src/cli.ts migrate",
+    "init-admin": "node ./src/cli.ts init-admin"
+  }
+}
