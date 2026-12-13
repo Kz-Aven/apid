@@ -7,12 +7,22 @@ import { join, resolve } from "node:path";
 import { installMcpForTargets } from "../src/mcp-installer.ts";
 import {
   ApidDatabase,
+  computeGatewayEndpoint,
+  digestObject,
   ensureApidDirs,
+  isGatewaySocketAvailable,
+  isWindowsNamedPipePath,
   loadOrCreateKeyMaterial,
+  signPayload,
 } from "../../../packages/core/src/index.ts";
+import {
+  buildIsolatedChildEnv,
+  resolveSpawnTarget,
+} from "../../../packages/runtime-adapters/common/src/index.ts";
 import {
   FederationCenterHubClient,
 } from "../../../packages/network-drivers/federation-center/src/index.ts";
+import { verifyReceiptIntegrity } from "../../mcp-server/src/index.ts";
 
 test("installMcpForTargets backs up configs, preserves existing entries, and is idempotent", () => {
   const fakeHome = mkdtempSync(join(tmpdir(), "apid-mcp-install-"));
@@ -330,5 +340,144 @@ test("buildCatalogFromLocalDb excludes private_trust_only services from public f
     assert.deepEqual(slugs, ["python-code-review"]);
   } finally {
     rmSync(tmpApidHome, { recursive: true, force: true });
+  }
+});
+
+test("verifyReceiptIntegrity validates digests and Ed25519 signature and detects tampering", () => {
+  const tmpApidHome = mkdtempSync(join(tmpdir(), "apid-receipt-verify-"));
+  try {
+    const paths = ensureApidDirs(tmpApidHome);
+    const keys = loadOrCreateKeyMaterial(paths);
+    const input = { code: "print(1 + 1)" };
+    const output = { summary: "ok", findings: [], severity_counts: { high: 0, medium: 0, low: 0 } };
+    const unsigned = {
+      receiptId: "rcpt_test_123",
+      taskId: "tsk_test_123",
+      serviceId: "python-code-review",
+      serviceVersion: 1,
+      providerAid: keys.aid,
+      callerAid: "aid_caller",
+      status: "delivered",
+      inputDigest: digestObject(input),
+      outputDigest: digestObject(output),
+      completedAt: new Date().toISOString(),
+    };
+    const signature = signPayload(unsigned, keys.privateKeyPem);
+    const receipt = { ...unsigned, signature };
+
+    // 1. 正常验证通过
+    const okRes = verifyReceiptIntegrity({
+      receipt,
+      input,
+      output,
+      knownPublicKeysByAid: { [keys.aid]: keys.publicKeyPem },
+    });
+    assert.equal(okRes.hasReceipt, true);
+    assert.equal(okRes.inputDigestMatches, true);
+    assert.equal(okRes.outputDigestMatches, true);
+    assert.equal(okRes.signatureVerified, true);
+
+    // 2. 输出被篡改时立即检出
+    const tamperedOut = verifyReceiptIntegrity({
+      receipt,
+      input,
+      output: { ...output, summary: "tampered" },
+      knownPublicKeysByAid: { [keys.aid]: keys.publicKeyPem },
+    });
+    assert.equal(tamperedOut.outputDigestMatches, false);
+
+    // 3. 签名被篡改时立即检出
+    const tamperedSig = verifyReceiptIntegrity({
+      receipt: { ...receipt, signature: "ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==" },
+      input,
+      output,
+      knownPublicKeysByAid: { [keys.aid]: keys.publicKeyPem },
+    });
+    assert.equal(tamperedSig.signatureVerified, false);
+
+    // 4. 远端公钥缺失时如实标注，不误报通过
+    const remoteNoKey = verifyReceiptIntegrity({
+      receipt,
+      input,
+      output,
+      knownPublicKeysByAid: {},
+    });
+    assert.equal(remoteNoKey.inputDigestMatches, true);
+    assert.equal(remoteNoKey.outputDigestMatches, true);
+    assert.equal(remoteNoKey.signatureVerified, "remote_public_key_unavailable");
+  } finally {
+    rmSync(tmpApidHome, { recursive: true, force: true });
+  }
+});
+
+test("Windows cross-platform helpers: named pipe endpoint, ready marker, .cmd shim unwrapping, and isolated env", () => {
+  // 1. Named pipe endpoint determinism & case-insensitivity on win32
+  const pipeA = computeGatewayEndpoint("C:\\Users\\Alice\\.apid", "C:\\Users\\Alice\\.apid\\run", "win32");
+  const pipeB = computeGatewayEndpoint("c:\\users\\alice\\.apid", "c:\\users\\alice\\.apid\\run", "win32");
+  assert.ok(isWindowsNamedPipePath(pipeA));
+  assert.match(pipeA, /^\\\\\.\\pipe\\apid-[0-9a-f]{16}$/);
+  assert.equal(pipeA, pipeB);
+
+  const posixSock = computeGatewayEndpoint("/tmp/.apid", "/tmp/.apid/run", "darwin");
+  assert.equal(isWindowsNamedPipePath(posixSock), false);
+  assert.ok(posixSock.endsWith("gateway.sock"));
+
+  // 2. Named pipe readiness uses gateway.ready marker file
+  const tmpDir = mkdtempSync(join(tmpdir(), "apid-win-compat-"));
+  try {
+    const readyPath = join(tmpDir, "gateway.ready");
+    assert.equal(
+      isGatewaySocketAvailable({ gatewaySocketPath: pipeA, gatewayReadyPath: readyPath }),
+      false,
+    );
+    writeFileSync(readyPath, '{"ok":true}\n');
+    assert.equal(
+      isGatewaySocketAvailable({ gatewaySocketPath: pipeA, gatewayReadyPath: readyPath }),
+      true,
+    );
+
+    // 3. Unwrap standard npm .cmd shim to node + script with shell: false
+    const binDir = join(tmpDir, "bin");
+    const pkgDir = join(tmpDir, "pkg");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(pkgDir, { recursive: true });
+    const fakeCliJs = join(pkgDir, "cli.js");
+    writeFileSync(fakeCliJs, "console.log('ok');\n");
+    const fakeCmd = join(binDir, "pi.cmd");
+    writeFileSync(fakeCmd, '@ECHO off\r\n"%_prog%"  "%dp0%\\..\\pkg\\cli.js" %*\r\n');
+
+    const unwrapped = resolveSpawnTarget(fakeCmd, ["--version"], "win32");
+    assert.equal(unwrapped.command, process.execPath);
+    assert.equal(unwrapped.shell, false);
+    assert.deepEqual(unwrapped.args, [fakeCliJs, "--version"]);
+
+    // Custom .cmd falls back to shell: true
+    const customCmd = join(binDir, "custom.cmd");
+    writeFileSync(customCmd, "@ECHO off\r\necho custom\r\n");
+    const fallback = resolveSpawnTarget(customCmd, ["--version"], "win32");
+    assert.equal(fallback.command, customCmd);
+    assert.equal(fallback.shell, true);
+
+    // 4. Isolated Windows child env preserves safe system vars and strips host secrets
+    const winEnv = buildIsolatedChildEnv(
+      "C:\\Users\\Alice\\.apid\\runtimes\\pi",
+      { PI_CODING_AGENT_DIR: "C:\\Users\\Alice\\.apid\\runtimes\\pi" },
+      "win32",
+      {
+        PATH: "C:\\Windows\\System32",
+        SYSTEMROOT: "C:\\Windows",
+        COMSPEC: "C:\\Windows\\System32\\cmd.exe",
+        PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        OPENAI_API_KEY: "sk-secret-must-not-leak",
+        USERPROFILE: "C:\\Users\\Alice",
+      },
+    );
+    assert.equal(winEnv.SYSTEMROOT, "C:\\Windows");
+    assert.equal(winEnv.COMSPEC, "C:\\Windows\\System32\\cmd.exe");
+    assert.equal(winEnv.USERPROFILE, "C:\\Users\\Alice\\.apid\\runtimes\\pi");
+    assert.equal(winEnv.HOME, "C:\\Users\\Alice\\.apid\\runtimes\\pi");
+    assert.equal(winEnv.OPENAI_API_KEY, undefined);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

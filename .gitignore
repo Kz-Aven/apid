@@ -26,5 +26,5 @@ APID-Federation-GCP-Spec.md
 
 # Local host handoff, personal deployment records & retrospective notes
 HANDOFF.md
-docs/build-retrospective-material.md
+/docs/
 federation-center/docs/gcp-deployment-report.md

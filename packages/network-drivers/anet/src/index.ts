@@ -37,6 +37,18 @@ function findExecutable(candidates: string[]): string | null {
 
 function whichBinary(name: string): string | null {
   try {
+    if (process.platform === "win32") {
+      const out = execFileSync("where.exe", [name], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      });
+      const first = out
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0 && existsSync(line));
+      return first ?? null;
+    }
     const out = execFileSync("which", [name], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     return out || null;
   } catch {

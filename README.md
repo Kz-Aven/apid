@@ -43,7 +43,7 @@ Want another Coding Agent (Pi, DeepSeek Harness, Hermes, Claude Code, Codex, Cur
    - 如果我同时提供了联邦中心地址 `<CENTER_URL>` 和一次性注册令牌 `<ENROLLMENT_TOKEN>`，请依次执行：
      `npm run apid -- center register --url "<CENTER_URL>" --token "<ENROLLMENT_TOKEN>" --name "<hub-name>"`
      `npm run apid -- center sync`
-     并在后台保持 `npm run apid -- center connect` 运行。
+     `npm run apid -- stop && npm run apid -- start`（单守护进程会自动托管出站 WSS 长连接与断线重连，无需另开 `center connect` 终端）。
    - 如果我暂未提供联邦中心信息，跳过本步并在最终汇报中提醒我后续如何接入。
 
 5. 端到端自检并输出验收报告：
@@ -128,7 +128,10 @@ An isolated working directory alone is not a security sandbox. APID binds every 
 ### Prerequisites
 
 - **Node.js `>= 22.18.0`** (uses native TypeScript type stripping, built-in `node:sqlite`, `node:crypto`, and `node:test` — zero external runtime dependencies for local core)
-- **macOS Apple Silicon** (primary verified environment for L2 Seatbelt sandboxing; Linux/containers supported for the Federation Center)
+- **macOS / Windows / Linux**:
+  - **macOS Apple Silicon**: full L0 / L1 / L2 (macOS Seatbelt OS sandbox) support via `0700` Unix Socket
+  - **Windows 10/11**: native Named Pipe (`\\.\pipe\apid-<hash>`) single-gateway + L0/L1 runtime adapters (`pi.cmd` / `where.exe` / isolated Windows env)
+  - **Linux**: Unix Socket single-gateway + Docker Compose self-hosted Public Federation Center
 
 ### 1. Run Local Unit & Security Gate Verification
 
@@ -228,8 +231,10 @@ npm run apid -- center register --url "https://<your-center-domain>" --token "<E
 # 2. Publish local services to the center directory
 npm run apid -- center sync
 
-# 3. Establish outbound WSS connection (works behind NAT with zero inbound ports)
-npm run apid -- center connect
+# 3. Restart the single-gateway daemon (automatically maintains outbound WSS once registered!)
+npm run apid -- stop && npm run apid -- start
+# Or run foreground WSS manually if you prefer a dedicated terminal:
+# npm run apid -- center connect
 
 # 4. Discover and invoke remote services on other hubs (or let your Agent call them via apid-mcp)
 npm run apid -- center discover --q python

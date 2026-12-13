@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,6 +11,7 @@ export interface ApidPaths {
   publicKeyPath: string;
   runDir: string;
   gatewaySocketPath: string;
+  gatewayReadyPath: string;
   daemonPidPath: string;
   logsDir: string;
   runtimesDir: string;
@@ -17,6 +19,34 @@ export interface ApidPaths {
   anetDir: string;
   hubDir: string;
   exportsDir: string;
+}
+
+export function isWindowsNamedPipePath(endpoint: string): boolean {
+  return endpoint.startsWith("\\\\.\\pipe\\");
+}
+
+export function computeGatewayEndpoint(
+  root: string,
+  runDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "win32") {
+    const hash = createHash("sha256")
+      .update(root.toLowerCase())
+      .digest("hex")
+      .slice(0, 16);
+    return `\\\\.\\pipe\\apid-${hash}`;
+  }
+  return join(runDir, "gateway.sock");
+}
+
+export function isGatewaySocketAvailable(
+  paths: Pick<ApidPaths, "gatewaySocketPath" | "gatewayReadyPath">,
+): boolean {
+  if (isWindowsNamedPipePath(paths.gatewaySocketPath)) {
+    return existsSync(paths.gatewayReadyPath);
+  }
+  return existsSync(paths.gatewaySocketPath);
 }
 
 export function resolveApidHome(overrideHome?: string): string {
@@ -35,7 +65,8 @@ export function getApidPaths(overrideHome?: string): ApidPaths {
     privateKeyPath: join(keysDir, "identity.ed25519.pem"),
     publicKeyPath: join(keysDir, "identity.ed25519.pub.pem"),
     runDir,
-    gatewaySocketPath: join(runDir, "gateway.sock"),
+    gatewaySocketPath: computeGatewayEndpoint(root, runDir),
+    gatewayReadyPath: join(runDir, "gateway.ready"),
     daemonPidPath: join(runDir, "daemon.pid"),
     logsDir: join(root, "logs"),
     runtimesDir: join(root, "runtimes"),

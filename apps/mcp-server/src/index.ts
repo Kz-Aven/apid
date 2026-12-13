@@ -1,15 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   ApidDatabase,
+  digestObject,
   ensureApidDirs,
+  isGatewaySocketAvailable,
   loadOrCreateKeyMaterial,
   signPayload,
+  verifyPayloadSignature,
 } from "../../../packages/core/src/index.ts";
 import {
   validateAgainstSchema,
   type PublicProfile,
+  type Receipt,
   type SignedServiceVersion,
 } from "../../../packages/schemas/src/index.ts";
 import {
@@ -26,6 +30,13 @@ interface JsonRpcRequest {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TERMINAL_CENTER_STATUSES = new Set([
+  "succeeded",
+  "failed",
+  "rejected",
+  "expired",
+  "cancelled",
+]);
 
 function parseCliApidHome(argv: string[]): string | undefined {
   for (let i = 0; i < argv.length; i++) {
@@ -39,17 +50,103 @@ function parseCliApidHome(argv: string[]): string | undefined {
   return undefined;
 }
 
+export interface ReceiptVerificationResult {
+  hasReceipt: boolean;
+  receiptId?: string;
+  providerAid?: string;
+  inputDigestMatches?: boolean;
+  outputDigestMatches?: boolean;
+  signatureFormatValid?: boolean;
+  signatureVerified?: boolean | "remote_public_key_unavailable";
+  summary: string;
+}
+
+export function verifyReceiptIntegrity(params: {
+  receipt?: Record<string, unknown> | Receipt | null;
+  input?: Record<string, unknown> | null;
+  output?: Record<string, unknown> | null;
+  knownPublicKeysByAid?: Record<string, string>;
+}): ReceiptVerificationResult {
+  const receipt = params.receipt as Record<string, unknown> | null | undefined;
+  if (!receipt || typeof receipt !== "object") {
+    return { hasReceipt: false, summary: "未附带交付回执。" };
+  }
+
+  const receiptId = typeof receipt.receiptId === "string" ? receipt.receiptId : undefined;
+  const providerAid = typeof receipt.providerAid === "string" ? receipt.providerAid : undefined;
+  const signature = typeof receipt.signature === "string" ? receipt.signature : "";
+  const signatureFormatValid = signature.startsWith("ed25519:") && signature.length > 20;
+
+  let inputDigestMatches: boolean | undefined;
+  if (params.input && typeof receipt.inputDigest === "string") {
+    inputDigestMatches = digestObject(params.input) === receipt.inputDigest;
+  }
+
+  let outputDigestMatches: boolean | undefined;
+  if (params.output && typeof receipt.outputDigest === "string") {
+    outputDigestMatches = digestObject(params.output) === receipt.outputDigest;
+  }
+
+  let signatureVerified: boolean | "remote_public_key_unavailable" = "remote_public_key_unavailable";
+  const pubKeyPem =
+    (typeof receipt.providerPublicKeyPem === "string" ? receipt.providerPublicKeyPem : undefined) ??
+    (providerAid ? params.knownPublicKeysByAid?.[providerAid] : undefined);
+
+  if (pubKeyPem && signatureFormatValid) {
+    const unsigned = {
+      receiptId: receipt.receiptId,
+      taskId: receipt.taskId,
+      serviceId: receipt.serviceId,
+      serviceVersion: receipt.serviceVersion,
+      providerAid: receipt.providerAid,
+      callerAid: receipt.callerAid,
+      status: receipt.status,
+      inputDigest: receipt.inputDigest,
+      outputDigest: receipt.outputDigest,
+      completedAt: receipt.completedAt,
+    };
+    signatureVerified = verifyPayloadSignature(unsigned, signature, pubKeyPem);
+  } else if (pubKeyPem && !signatureFormatValid) {
+    signatureVerified = false;
+  }
+
+  const checks: string[] = [];
+  if (inputDigestMatches !== undefined) {
+    checks.push(`inputDigest=${inputDigestMatches ? "OK" : "MISMATCH"}`);
+  }
+  if (outputDigestMatches !== undefined) {
+    checks.push(`outputDigest=${outputDigestMatches ? "OK" : "MISMATCH"}`);
+  }
+  checks.push(`ed25519=${String(signatureVerified)}`);
+
+  return {
+    hasReceipt: true,
+    receiptId,
+    providerAid,
+    ...(inputDigestMatches !== undefined ? { inputDigestMatches } : {}),
+    ...(outputDigestMatches !== undefined ? { outputDigestMatches } : {}),
+    signatureFormatValid,
+    signatureVerified,
+    summary: `回执核验：${checks.join(" | ")}`,
+  };
+}
+
 const TOOLS = [
   {
     name: "apid_discover_services",
     description:
-      "搜索本机同 Hub（services，可直接用 slug 调用本机其他 Agent 如 DSH/Hermes/Pi 的服务，含 private_trust_only）以及公网联邦中心（federationCenterServices，用 centerServiceId UUID 跨 Hub 调用）中所有在线可调用的服务，返回服务 ID、归属 Hub、isLocalHub 标记、隔离等级、可见性与输入 Schema。",
+      "搜索本机同 Hub（services，可直接用 slug 调用本机其他 Agent 如 DSH/Hermes/Pi 的服务，含 private_trust_only）以及公网联邦中心（federationCenterServices，用 centerServiceId UUID 跨 Hub 调用）中所有在线可调用的服务。支持 scope='remote' 仅查看外部其他 Hub 的服务，避免同名混淆。",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", description: "关键词（匹配服务名、简介或 Agent 名称）" },
         tags: { type: "array", items: { type: "string" }, description: "能力标签列表" },
         language: { type: "string", description: "语言代码，如 zh-CN / en" },
+        scope: {
+          type: "string",
+          enum: ["all", "remote", "local"],
+          description: "筛选范围：all（默认，本机+中心）、remote（仅非本机的远端外部 Hub 服务）、local（仅本机 Hub 服务）",
+        },
       },
     },
   },
@@ -77,7 +174,7 @@ const TOOLS = [
   {
     name: "apid_invoke_service",
     description:
-      "按服务契约调用目标 Agent 服务并等待结构化结果。支持自动路由：传入联邦中心 UUID（centerServiceId）时经公网联邦中心跨 Hub 派发并等待返回；传入本机 slug 时调用本机 APID 网关。自动执行本地 Schema 预校验与幂等键保护。",
+      "按服务契约调用目标 Agent 服务。传入联邦中心 UUID（centerServiceId）时经公网联邦中心跨 Hub 派发；默认同步等待最多 45 秒（避免触发 MCP 客户端 60 秒硬超时），若超时仍在执行会优雅返回 status='in_progress' 与 task_id，供随后调用 apid_get_task 轮询。传入本机 slug 时直连本机网关。自动执行本地 Schema 预校验、幂等键保护与回执摘要/签名核验。",
     inputSchema: {
       type: "object",
       required: ["service_id", "input"],
@@ -95,16 +192,28 @@ const TOOLS = [
           enum: ["auto", "center", "local"],
           description: "目标路由，默认 auto",
         },
+        async: {
+          type: "boolean",
+          description: "设为 true 时提交后立即返回 task_id（等价 wait_seconds=0），适合长耗时 L2 沙箱任务",
+        },
+        wait_seconds: {
+          type: "integer",
+          description: "单次 MCP 调用同步等待上限（秒），默认 45，范围 0-55（避免撞到宿主 60s MCP 超时）",
+        },
+        deadline_seconds: {
+          type: "integer",
+          description: "联邦中心任务执行截止时间（秒），默认 120，范围 10-300",
+        },
         timeout_seconds: {
           type: "integer",
-          description: "等待远程任务完成的最大秒数（默认 90，范围 10-300）",
+          description: "（兼容旧参数）等同 deadline_seconds",
         },
       },
     },
   },
   {
     name: "apid_get_task",
-    description: "查询已发起任务的状态、结构化输出与签名交付回执（自动兼容联邦中心 UUID 任务与本机 tsk_ 任务）。",
+    description: "查询已发起任务的状态、结构化输出、签名交付回执与自动核验结果（自动兼容联邦中心 UUID 任务与本机 tsk_ 任务）。",
     inputSchema: {
       type: "object",
       required: ["task_id"],
@@ -128,7 +237,7 @@ const TOOLS = [
   },
   {
     name: "apid_my_status",
-    description: "查询本机 Agent Public Identity 的 AID、网关健康度、已接入 Runtime、已连接公网联邦中心与联邦对端状态。",
+    description: "查询本机 Agent Public Identity 的 AID、网关健康度、已接入 Runtime、已连接公网联邦中心及实时 WSS 在线态。",
     inputSchema: {
       type: "object",
       properties: {},
@@ -156,15 +265,31 @@ export async function handleMcpToolCall(
   try {
     const identity = db.getPrimaryIdentity();
     const keys = loadOrCreateKeyMaterial(paths, identity?.aid);
-    const gatewayRunning = existsSync(paths.gatewaySocketPath);
+    const gatewayRunning = isGatewaySocketAvailable(paths);
     const centerBinding = loadCenterBinding(paths);
+    const knownPublicKeysByAid: Record<string, string> = {
+      [keys.aid]: keys.publicKeyPem,
+    };
 
     if (toolName === "apid_my_status") {
+      let daemonHealth: Record<string, unknown> | null = null;
+      if (gatewayRunning) {
+        try {
+          const h = await requestGatewayOverUnixSocket<Record<string, unknown>>(
+            paths.gatewaySocketPath,
+            "GET",
+            "/healthz",
+          );
+          daemonHealth = h.data;
+        } catch {
+          daemonHealth = null;
+        }
+      }
       return {
         apidHome: paths.root,
         aid: identity?.aid ?? keys.aid,
         displayName: identity?.displayName ?? "uninitialized",
-        gatewayRunning,
+        gatewayRunning: Boolean(daemonHealth?.ok ?? gatewayRunning),
         socketPath: paths.gatewaySocketPath,
         centerBinding: centerBinding
           ? {
@@ -173,6 +298,10 @@ export async function handleMcpToolCall(
               hubName: centerBinding.hubName,
               federationId: centerBinding.federationId,
               catalogRevision: centerBinding.catalogRevision,
+              daemonCenterConnected:
+                typeof (daemonHealth?.center as { connected?: boolean } | undefined)?.connected === "boolean"
+                  ? (daemonHealth?.center as { connected: boolean }).connected
+                  : undefined,
             }
           : null,
         runtimes: db.listRuntimeBindings(),
@@ -185,38 +314,42 @@ export async function handleMcpToolCall(
       const query = String(args.query ?? "").toLowerCase();
       const tags = Array.isArray(args.tags) ? args.tags.map((t) => String(t).toLowerCase()) : [];
       const language = args.language ? String(args.language).toLowerCase() : "";
+      const scope =
+        args.scope === "remote" || args.scope === "local" ? args.scope : "all";
 
       let centerServices: Array<Record<string, unknown>> = [];
       let centerError: string | undefined;
-      if (centerBinding) {
+      if (centerBinding && scope !== "local") {
         try {
           const client = new FederationCenterHubClient({ apidHome: paths.root });
           const remote = await client.discoverPublicAgents({
             q: query || undefined,
             tag: tags[0] || undefined,
           });
-          centerServices = remote.items.flatMap((it) =>
-            it.services.map((s) => ({
-              source: "federation_center",
-              centerServiceId: s.service_id,
-              serviceSlug: s.service_slug,
-              invokeWithServiceId: s.service_id,
-              recommendedRoute: "center_uuid",
-              name: s.name,
-              summary: s.description,
-              tags: s.tags,
-              requiredIsolationTier: s.required_isolation_tier,
-              inputSchema: s.input_schema,
-              outputSchema: s.output_schema,
-              agentId: it.agent.agent_id,
-              agentDisplayName: it.agent.display_name,
-              providerAid: it.agent.external_aid,
-              hubId: s.hub_id,
-              hubName: it.hub_name,
-              hubOnline: it.hub_online,
-              isLocalHub: Boolean(centerBinding && s.hub_id === centerBinding.hubId),
-            })),
-          );
+          centerServices = remote.items
+            .flatMap((it) =>
+              it.services.map((s) => ({
+                source: "federation_center",
+                centerServiceId: s.service_id,
+                serviceSlug: s.service_slug,
+                invokeWithServiceId: s.service_id,
+                recommendedRoute: "center_uuid",
+                name: s.name,
+                summary: s.description,
+                tags: s.tags,
+                requiredIsolationTier: s.required_isolation_tier,
+                inputSchema: s.input_schema,
+                outputSchema: s.output_schema,
+                agentId: it.agent.agent_id,
+                agentDisplayName: it.agent.display_name,
+                providerAid: it.agent.external_aid,
+                hubId: s.hub_id,
+                hubName: it.hub_name,
+                hubOnline: it.hub_online,
+                isLocalHub: Boolean(centerBinding && s.hub_id === centerBinding.hubId),
+              })),
+            )
+            .filter((item) => (scope === "remote" ? !item.isLocalHub : true));
         } catch (err) {
           centerError = err instanceof Error ? err.message : String(err);
         }
@@ -224,7 +357,7 @@ export async function handleMcpToolCall(
 
       let localProviderAid = identity?.aid ?? keys.aid;
       let matched: PublicProfile["services"] = [];
-      if (gatewayRunning) {
+      if (gatewayRunning && scope !== "remote") {
         try {
           const resp = await requestGatewayOverUnixSocket<PublicProfile>(
             paths.gatewaySocketPath,
@@ -260,12 +393,13 @@ export async function handleMcpToolCall(
 
       return {
         providerAid: localProviderAid,
+        scope,
         localGatewayRunning: gatewayRunning,
         centerUrl: centerBinding?.centerUrl ?? null,
         ownHubId: centerBinding?.hubId ?? null,
         ownHubName: centerBinding?.hubName ?? null,
         routingHint:
-          "调用本机同 Hub 其他 Agent 服务（含 private_trust_only，位于 services 数组）时请直接传入本地 slug（如 text-analyzer），以本机可信身份直连；调用跨 Hub 公网联邦服务（位于 federationCenterServices 数组）时传入 centerServiceId（UUID）。",
+          "调用本机同 Hub 其他 Agent 服务（含 private_trust_only，位于 services 数组）时请直接传入本地 slug（如 text-analyzer），以本机可信身份直连；调用跨 Hub 公网联邦服务（位于 federationCenterServices 数组）时传入 centerServiceId（UUID）；若只要外部其他机器的服务，请传 scope='remote'。",
         ...(centerError ? { centerError } : {}),
         count: localServicesAnnotated.length + centerServices.length,
         federationCenterServices: centerServices,
@@ -285,6 +419,7 @@ export async function handleMcpToolCall(
         return {
           source: "federation_center",
           centerUrl: centerBinding?.centerUrl ?? null,
+          isLocalHub: Boolean(centerBinding && detail.hub_id === centerBinding.hubId),
           service: detail,
         };
       }
@@ -321,31 +456,65 @@ export async function handleMcpToolCall(
         const detail = await client.getPublicService(serviceId);
         validateAgainstSchema(input, detail.input_schema, 128 * 1024, "input");
 
-        const timeoutSec = Math.min(
-          300,
-          Math.max(10, Number(args.timeout_seconds ?? 90) || 90),
-        );
+        const rawDeadline = args.deadline_seconds ?? args.timeout_seconds ?? 120;
+        const deadlineSec = Math.min(300, Math.max(10, Number(rawDeadline) || 120));
+
+        const isAsync = args.async === true;
+        const rawWait = isAsync ? 0 : (args.wait_seconds ?? 45);
+        const waitSec = Math.min(55, Math.max(0, Number(rawWait)));
+
         const submitted = await client.submitTask({
           serviceId,
           input,
           idempotencyKey,
-          deadlineSeconds: timeoutSec,
+          deadlineSeconds: deadlineSec,
         });
-        const finalTask = await client.waitForTaskResult(
-          submitted.task.task_id,
-          timeoutSec * 1000,
-        );
+
+        const serviceMeta = {
+          centerServiceId: detail.service_id,
+          serviceSlug: detail.service_slug,
+          name: detail.name,
+          requiredIsolationTier: detail.required_isolation_tier,
+          targetHubId: detail.hub_id,
+          isLocalHub: Boolean(centerBinding && detail.hub_id === centerBinding.hubId),
+        };
+
+        const finalTask =
+          waitSec > 0
+            ? await client.waitForTaskResult(submitted.task.task_id, waitSec * 1000)
+            : submitted.task;
+
+        if (!TERMINAL_CENTER_STATUSES.has(finalTask.status)) {
+          return {
+            source: "federation_center",
+            centerUrl: centerBinding?.centerUrl ?? null,
+            status: "in_progress",
+            task_id: finalTask.task_id,
+            idempotency_key: idempotencyKey,
+            replayed: submitted.replayed,
+            waitedSeconds: waitSec,
+            service: serviceMeta,
+            task: finalTask,
+            nextAction:
+              "远程任务仍在执行中（已主动在 MCP 客户端超时前返回，任务未失败）。请调用 apid_get_task(task_id) 轮询结果，或使用相同 idempotency_key 安全重放。",
+          };
+        }
+
+        const receiptVerification = verifyReceiptIntegrity({
+          receipt: finalTask.receipt,
+          input: finalTask.input,
+          output: finalTask.result,
+          knownPublicKeysByAid,
+        });
+
         return {
           source: "federation_center",
           centerUrl: centerBinding?.centerUrl ?? null,
+          status: finalTask.status,
           replayed: submitted.replayed,
-          service: {
-            centerServiceId: detail.service_id,
-            serviceSlug: detail.service_slug,
-            name: detail.name,
-            requiredIsolationTier: detail.required_isolation_tier,
-          },
+          service: serviceMeta,
           task: finalTask,
+          receiptVerification,
         };
       }
 
@@ -389,7 +558,10 @@ export async function handleMcpToolCall(
       };
       const callerSignature = signPayload(signable, keys.privateKeyPem);
 
-      const resp = await requestGatewayOverUnixSocket(
+      const resp = await requestGatewayOverUnixSocket<{
+        task?: { output?: Record<string, unknown> };
+        receipt?: Record<string, unknown>;
+      }>(
         paths.gatewaySocketPath,
         "POST",
         "/v1/service/invoke",
@@ -400,7 +572,16 @@ export async function handleMcpToolCall(
           callerScope: "trusted",
         },
       );
-      return resp.data;
+      const receiptVerification = verifyReceiptIntegrity({
+        receipt: resp.data.receipt,
+        input,
+        output: resp.data.task?.output,
+        knownPublicKeysByAid,
+      });
+      return {
+        ...resp.data,
+        receiptVerification,
+      };
     }
 
     if (toolName === "apid_get_task") {
@@ -410,7 +591,13 @@ export async function handleMcpToolCall(
       if (shouldUseCenter(taskId, args.target, Boolean(centerBinding))) {
         const client = new FederationCenterHubClient({ apidHome: paths.root });
         const task = await client.getTask(taskId);
-        return { source: "federation_center", task };
+        const receiptVerification = verifyReceiptIntegrity({
+          receipt: task.receipt,
+          input: task.input,
+          output: task.result,
+          knownPublicKeysByAid,
+        });
+        return { source: "federation_center", task, receiptVerification };
       }
 
       if (!gatewayRunning) {
@@ -420,13 +607,21 @@ export async function handleMcpToolCall(
         };
       }
 
-      const resp = await requestGatewayOverUnixSocket(
+      const resp = await requestGatewayOverUnixSocket<{
+        task?: { output?: Record<string, unknown> };
+        receipt?: Record<string, unknown>;
+      }>(
         paths.gatewaySocketPath,
         "POST",
         "/v1/task/status",
         { taskId },
       );
-      return resp.data;
+      const receiptVerification = verifyReceiptIntegrity({
+        receipt: resp.data.receipt,
+        output: resp.data.task?.output,
+        knownPublicKeysByAid,
+      });
+      return { ...resp.data, receiptVerification };
     }
 
     if (toolName === "apid_cancel_task") {
@@ -549,7 +744,8 @@ async function handleRpcRequest(req: JsonRpcRequest, cliApidHome?: string): Prom
 }
 
 const isEntryPoint =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 
 if (isEntryPoint) {
   const cliApidHome = parseCliApidHome(process.argv.slice(2));

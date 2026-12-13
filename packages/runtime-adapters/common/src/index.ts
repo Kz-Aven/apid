@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import type {
   IsolationTier,
   RuntimeType,
@@ -43,8 +44,22 @@ export interface RuntimeAdapter extends RuntimeExecutor {
   health(profileDir: string): RuntimeHealthStatus;
 }
 
-export function whichExec(bin: string): string | null {
+export function whichExec(bin: string, platform: NodeJS.Platform = process.platform): string | null {
   try {
+    if (platform === "win32") {
+      const out = execFileSync("where.exe", [bin], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      });
+      const candidates = out
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && existsSync(line));
+      if (candidates.length === 0) return null;
+      const preferred = candidates.find((c) => /\.(exe|cmd|bat)$/i.test(c));
+      return preferred ?? candidates[0];
+    }
     const out = execFileSync("which", [bin], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
@@ -53,6 +68,99 @@ export function whichExec(bin: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function resolveWindowsBatchTarget(cmdPath: string): {
+  command: string;
+  prefixArgs: string[];
+  shell: boolean;
+} {
+  try {
+    const content = readFileSync(cmdPath, "utf8");
+    const baseDir = dirname(cmdPath);
+
+    // 1. 标准 npm / Node CLI shim：包含 "%dp0%\...\cli.js" 或 "%~dp0\...\cli.mjs"
+    const jsMatch = content.match(/"(?:%dp0%|%~dp0)[\\/]([^"\r\n]+\.(?:mjs|cjs|js))"/i);
+    if (jsMatch) {
+      const scriptPath = resolve(baseDir, jsMatch[1].replace(/\\/g, "/"));
+      if (existsSync(scriptPath)) {
+        return { command: process.execPath, prefixArgs: [scriptPath], shell: false };
+      }
+    }
+
+    // 2. 包装独立 .exe 的 batch shim
+    const exeMatch = content.match(/"(?:%dp0%|%~dp0)[\\/]([^"\r\n]+\.exe)"/i);
+    if (exeMatch) {
+      const exePath = resolve(baseDir, exeMatch[1].replace(/\\/g, "/"));
+      if (existsSync(exePath)) {
+        return { command: exePath, prefixArgs: [], shell: false };
+      }
+    }
+  } catch {
+    // fallback to shell execution below
+  }
+  return { command: cmdPath, prefixArgs: [], shell: true };
+}
+
+export function resolveSpawnTarget(
+  exe: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+): { command: string; args: string[]; shell: boolean } {
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(exe)) {
+    const resolved = resolveWindowsBatchTarget(exe);
+    return {
+      command: resolved.command,
+      args: [...resolved.prefixArgs, ...args],
+      shell: resolved.shell,
+    };
+  }
+  return { command: exe, args, shell: false };
+}
+
+const WINDOWS_SAFE_SYSTEM_ENV_KEYS = [
+  "SYSTEMROOT",
+  "SystemRoot",
+  "COMSPEC",
+  "ComSpec",
+  "WINDIR",
+  "PATHEXT",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "TEMP",
+  "TMP",
+  "PROGRAMFILES",
+  "ProgramFiles",
+  "PROGRAMFILES(X86)",
+  "PROGRAMDATA",
+  "OS",
+  "PROCESSOR_ARCHITECTURE",
+  "NUMBER_OF_PROCESSORS",
+  "SYSTEMDRIVE",
+] as const;
+
+export function buildIsolatedChildEnv(
+  profileDir: string,
+  extraEnv: Record<string, string> = {},
+  platform: NodeJS.Platform = process.platform,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {
+    PATH: sourceEnv.PATH ?? sourceEnv.Path ?? (platform === "win32" ? "" : "/usr/bin:/bin"),
+    HOME: profileDir,
+    NO_PROXY: "127.0.0.1,localhost",
+  };
+  if (platform === "win32") {
+    for (const key of WINDOWS_SAFE_SYSTEM_ENV_KEYS) {
+      const val = sourceEnv[key];
+      if (typeof val === "string" && val.length > 0) {
+        env[key] = val;
+      }
+    }
+    env.USERPROFILE = profileDir;
+    env.HOMEPATH = profileDir;
+  }
+  return { ...env, ...extraEnv };
 }
 
 export function buildStructuredTaskPrompt(req: RuntimeExecuteRequest): string {

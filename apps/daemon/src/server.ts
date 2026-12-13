@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from "node:http";
 import {
   ApidError,
@@ -10,6 +10,7 @@ import {
   ApidDatabase,
   ApidGateway,
   ensureApidDirs,
+  isWindowsNamedPipePath,
   loadOrCreateKeyMaterial,
   type ApidPaths,
   type RuntimeExecutor,
@@ -75,6 +76,7 @@ export async function startGatewayDaemon(options?: {
   apidHome?: string;
   simulatedRuntimes?: boolean;
   customExecutors?: Record<string, RuntimeExecutor>;
+  getCenterStatus?: () => Record<string, unknown> | null;
 }): Promise<GatewayDaemonHandle> {
   const paths = ensureApidDirs(options?.apidHome);
   const db = new ApidDatabase(paths.dbPath);
@@ -111,8 +113,16 @@ export async function startGatewayDaemon(options?: {
     }
   }
 
-  if (existsSync(paths.gatewaySocketPath)) {
+  const isNamedPipe = isWindowsNamedPipePath(paths.gatewaySocketPath);
+  if (!isNamedPipe && existsSync(paths.gatewaySocketPath)) {
     unlinkSync(paths.gatewaySocketPath);
+  }
+  if (existsSync(paths.gatewayReadyPath)) {
+    try {
+      unlinkSync(paths.gatewayReadyPath);
+    } catch {
+      // ignore stale ready marker
+    }
   }
 
   const server = createServer(async (req, res) => {
@@ -132,6 +142,7 @@ export async function startGatewayDaemon(options?: {
           recoveredTasks,
           servicesCount: db.listServices().length,
           runtimesCount: db.listRuntimeBindings().length,
+          ...(options?.getCenterStatus ? { center: options.getCenterStatus() } : {}),
         });
         return;
       }
@@ -423,11 +434,22 @@ export async function startGatewayDaemon(options?: {
     });
   });
 
-  try {
-    chmodSync(paths.gatewaySocketPath, 0o600);
-  } catch {
-    // ignore
+  if (!isNamedPipe) {
+    try {
+      chmodSync(paths.gatewaySocketPath, 0o600);
+    } catch {
+      // ignore
+    }
   }
+  writeFileSync(
+    paths.gatewayReadyPath,
+    JSON.stringify({
+      pid: process.pid,
+      endpoint: paths.gatewaySocketPath,
+      startedAt: new Date().toISOString(),
+    }) + "\n",
+    { mode: 0o600 },
+  );
 
   return {
     server,
@@ -438,7 +460,14 @@ export async function startGatewayDaemon(options?: {
     recoveredTasks,
     async close() {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      if (existsSync(paths.gatewaySocketPath)) {
+      if (existsSync(paths.gatewayReadyPath)) {
+        try {
+          unlinkSync(paths.gatewayReadyPath);
+        } catch {
+          // ignore
+        }
+      }
+      if (!isNamedPipe && existsSync(paths.gatewaySocketPath)) {
         try {
           unlinkSync(paths.gatewaySocketPath);
         } catch {

@@ -11,8 +11,10 @@ import type {
   RuntimeExecuteResult,
 } from "../../../core/src/index.ts";
 import {
+  buildIsolatedChildEnv,
   buildStructuredTaskPrompt,
   extractLastJsonObject,
+  resolveSpawnTarget,
   whichExec,
   type ProvisionResult,
   type RuntimeAdapter,
@@ -53,13 +55,16 @@ export class DshRuntimeAdapter implements RuntimeAdapter {
 
     let version = "installed";
     try {
-      version = execFileSync(exe, ["--version"], {
+      const target = resolveSpawnTarget(exe, ["--version"]);
+      version = execFileSync(target.command, target.args, {
         encoding: "utf8",
         timeout: 4000,
+        shell: target.shell,
+        windowsHide: true,
         stdio: ["ignore", "pipe", "ignore"],
       })
         .trim()
-        .split("\n")[0] || "installed";
+        .split(/\r?\n/)[0] || "installed";
     } catch {
       version = "0.2.x (detected)";
     }
@@ -274,14 +279,14 @@ export class DshRuntimeAdapter implements RuntimeAdapter {
   ): Promise<string> {
     return new Promise((resolvePromise, reject) => {
       const workspaceDir = join(profileDir, "workspace");
-      const child = spawn(exe, ["headless", "-"], {
+      const target = resolveSpawnTarget(exe, ["headless", "-"]);
+      const child = spawn(target.command, target.args, {
         cwd: existsSync(workspaceDir) ? workspaceDir : profileDir,
-        env: {
-          PATH: process.env.PATH ?? "/usr/bin:/bin",
-          HOME: profileDir,
+        env: buildIsolatedChildEnv(profileDir, {
           DSH_HOME: profileDir,
-          NO_PROXY: "127.0.0.1,localhost",
-        },
+        }),
+        shell: target.shell,
+        windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
       });
       child.stdin.write(prompt);

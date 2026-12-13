@@ -10,8 +10,10 @@ import type {
   RuntimeExecuteResult,
 } from "../../../core/src/index.ts";
 import {
+  buildIsolatedChildEnv,
   buildStructuredTaskPrompt,
   extractLastJsonObject,
+  resolveSpawnTarget,
   whichExec,
   type ProvisionResult,
   type RuntimeAdapter,
@@ -41,26 +43,40 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
   }
 
   detect(): RuntimeDetectResult {
-    const candidate = join(homedir(), ".local", "bin", "pi");
-    const exe = existsSync(candidate) ? candidate : whichExec("pi");
+    const candidates =
+      process.platform === "win32"
+        ? [
+            join(homedir(), ".pi", "agent", "bin", "pi.cmd"),
+            join(homedir(), ".pi", "agent", "bin", "pi.exe"),
+            join(homedir(), ".local", "bin", "pi.cmd"),
+            join(homedir(), ".local", "bin", "pi.exe"),
+          ]
+        : [
+            join(homedir(), ".local", "bin", "pi"),
+            join(homedir(), ".pi", "agent", "bin", "pi"),
+          ];
+    const exe = candidates.find((c) => existsSync(c)) ?? whichExec("pi");
     if (!exe) {
       return {
         runtimeType: "pi",
         installed: false,
         supportedTiers: ["L0"],
-        notes: ["未检测到 Pi CLI（预期路径：~/.local/bin/pi 或 PATH）。"],
+        notes: ["未检测到 Pi CLI（预期路径：~/.local/bin/pi、~/.pi/agent/bin/pi.cmd 或 PATH）。"],
       };
     }
 
     let version = "installed";
     try {
-      version = execFileSync(exe, ["--version"], {
+      const target = resolveSpawnTarget(exe, ["--version"]);
+      version = execFileSync(target.command, target.args, {
         encoding: "utf8",
         timeout: 4000,
+        shell: target.shell,
+        windowsHide: true,
         stdio: ["ignore", "pipe", "ignore"],
       })
         .trim()
-        .split("\n")[0] || "installed";
+        .split(/\r?\n/)[0] || "installed";
     } catch {
       version = "1.x (detected)";
     }
@@ -253,30 +269,26 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
   ): Promise<string> {
     return new Promise((resolvePromise, reject) => {
       const workspaceDir = join(profileDir, "workspace");
-      const child = spawn(
-        exe,
-        [
-          "--no-tools",
-          "--no-extensions",
-          "--no-session",
-          "--agent-dir",
-          profileDir,
-          "-e",
-          guardPath,
-          "-p",
-          prompt,
-        ],
-        {
-          cwd: existsSync(workspaceDir) ? workspaceDir : profileDir,
-          env: {
-            PATH: process.env.PATH ?? "/usr/bin:/bin",
-            HOME: profileDir,
-            PI_CODING_AGENT_DIR: profileDir,
-            NO_PROXY: "127.0.0.1,localhost",
-          },
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
+      const target = resolveSpawnTarget(exe, [
+        "--no-tools",
+        "--no-extensions",
+        "--no-session",
+        "--agent-dir",
+        profileDir,
+        "-e",
+        guardPath,
+        "-p",
+        prompt,
+      ]);
+      const child = spawn(target.command, target.args, {
+        cwd: existsSync(workspaceDir) ? workspaceDir : profileDir,
+        env: buildIsolatedChildEnv(profileDir, {
+          PI_CODING_AGENT_DIR: profileDir,
+        }),
+        shell: target.shell,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
 
       let out = "";
       let err = "";

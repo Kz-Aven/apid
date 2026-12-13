@@ -16,6 +16,8 @@ import {
   digestObject,
   ensureApidDirs,
   getApidPaths,
+  isGatewaySocketAvailable,
+  isWindowsNamedPipePath,
   loadOrCreateKeyMaterial,
 } from "../../../packages/core/src/index.ts";
 import {
@@ -30,7 +32,10 @@ import { DshRuntimeAdapter } from "../../../packages/runtime-adapters/dsh/src/in
 import { PiRuntimeAdapter } from "../../../packages/runtime-adapters/pi/src/index.ts";
 import { HermesRuntimeAdapter } from "../../../packages/runtime-adapters/hermes/src/index.ts";
 import { exportPublicProfileBundle } from "../../../packages/profile-renderer/src/index.ts";
-import { FederationCenterHubClient } from "../../../packages/network-drivers/federation-center/src/index.ts";
+import {
+  FederationCenterHubClient,
+  loadCenterBinding,
+} from "../../../packages/network-drivers/federation-center/src/index.ts";
 import { requestGatewayOverUnixSocket } from "../../daemon/src/server.ts";
 import { startLocalWebServer } from "../../local-web/src/server.ts";
 import {
@@ -96,7 +101,7 @@ function printHelp(): void {
   apid center invoke --service-id <uuid> --input <json> 向公网联邦中心提交跨 Hub 任务并等待结果
   apid mcp install <pi|dsh|hermes|all>                  为本机日常 Agent 备份并挂载 apid MCP Server
   apid mcp print                                        打印适用于三方 Agent 的通用 MCP JSON/YAML 配置
-  apid start [--simulated]                              后台启动 Unix Socket 单闸门守护进程
+  apid start [--simulated] [--no-center]                后台启动单闸门守护进程（已绑定联邦中心时自动托管 WSS 长连接）
   apid web [--port 18520]                               启动仅限 127.0.0.1 访问的 4 页本地 Web 控制台
   apid stop                                             停止后台守护进程
   apid uninstall --yes                                  删除隔离目录 ~/.apid（绝不碰原有 Agent 配置）
@@ -209,7 +214,7 @@ async function main(): Promise<void> {
     const db = new ApidDatabase(paths.dbPath);
     try {
       let daemonHealth: Record<string, unknown> | null = null;
-      if (existsSync(paths.gatewaySocketPath)) {
+      if (isGatewaySocketAvailable(paths)) {
         try {
           const resp = await requestGatewayOverUnixSocket(paths.gatewaySocketPath, "GET", "/healthz");
           daemonHealth = resp.data;
@@ -236,6 +241,7 @@ async function main(): Promise<void> {
               visibility: s.manifest.visibility,
             })),
             federationPeers: db.listFederationPeers(),
+            centerBinding: loadCenterBinding(paths),
           },
           null,
           2,
@@ -296,7 +302,7 @@ async function main(): Promise<void> {
         console.log(
           JSON.stringify(
             {
-              gatewaySocketExists: existsSync(paths.gatewaySocketPath),
+              gatewaySocketExists: isGatewaySocketAvailable(paths),
               anet: detectAnetBinaries(),
               tailscale: detectTailscaleStatus(),
               runtimes: report,
@@ -785,23 +791,46 @@ async function main(): Promise<void> {
     const child = spawn(process.execPath, [daemonScript], {
       detached: true,
       stdio: "ignore",
+      windowsHide: true,
       env: {
         ...process.env,
         APID_HOME: paths.root,
         ...(flags.simulated ? { APID_SIMULATED_RUNTIMES: "1" } : {}),
+        ...(flags["no-center"] ? { APID_DISABLE_CENTER_AUTO_CONNECT: "1" } : {}),
       },
     });
     child.unref();
-    // Wait briefly for Unix socket readiness
+    // Wait briefly for Unix socket / Windows Named Pipe readiness (and optional center auto-connect)
     for (let i = 0; i < 20; i++) {
-      if (existsSync(paths.gatewaySocketPath)) break;
+      if (isGatewaySocketAvailable(paths)) break;
       await new Promise((r) => setTimeout(r, 150));
+    }
+    const centerBinding = loadCenterBinding(paths);
+    let health: Record<string, unknown> | null = null;
+    if (isGatewaySocketAvailable(paths)) {
+      // 若已配置中心，给自动建连留短暂握手窗口以便立即汇报在线态
+      const waitChecks = centerBinding && !flags["no-center"] ? 12 : 1;
+      for (let i = 0; i < waitChecks; i++) {
+        try {
+          const resp = await requestGatewayOverUnixSocket<Record<string, unknown>>(
+            paths.gatewaySocketPath,
+            "GET",
+            "/healthz",
+          );
+          health = resp.data;
+          if ((health.center as { connected?: boolean } | undefined)?.connected) break;
+        } catch {
+          // retry briefly
+        }
+        if (i + 1 < waitChecks) await new Promise((r) => setTimeout(r, 200));
+      }
     }
     console.log(
       JSON.stringify({
-        ok: existsSync(paths.gatewaySocketPath),
+        ok: isGatewaySocketAvailable(paths),
         pid: child.pid,
         socketPath: paths.gatewaySocketPath,
+        ...(health?.center ? { center: health.center } : {}),
       }),
     );
     return;
@@ -820,7 +849,10 @@ async function main(): Promise<void> {
       }
       rmSync(paths.daemonPidPath, { force: true });
     }
-    rmSync(paths.gatewaySocketPath, { force: true });
+    rmSync(paths.gatewayReadyPath, { force: true });
+    if (!isWindowsNamedPipePath(paths.gatewaySocketPath)) {
+      rmSync(paths.gatewaySocketPath, { force: true });
+    }
     console.log(JSON.stringify({ ok: true, stopped: true }));
     return;
   }

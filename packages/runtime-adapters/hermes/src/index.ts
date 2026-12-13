@@ -10,8 +10,10 @@ import type {
   RuntimeExecuteResult,
 } from "../../../core/src/index.ts";
 import {
+  buildIsolatedChildEnv,
   buildStructuredTaskPrompt,
   extractLastJsonObject,
+  resolveSpawnTarget,
   whichExec,
   type ProvisionResult,
   type RuntimeAdapter,
@@ -50,8 +52,14 @@ export class HermesRuntimeAdapter implements RuntimeAdapter {
   }
 
   detect(): RuntimeDetectResult {
-    const candidate = join(homedir(), ".local", "bin", "hermes");
-    const exe = existsSync(candidate) ? candidate : whichExec("hermes");
+    const candidates =
+      process.platform === "win32"
+        ? [
+            join(homedir(), ".local", "bin", "hermes.exe"),
+            join(homedir(), ".local", "bin", "hermes.cmd"),
+          ]
+        : [join(homedir(), ".local", "bin", "hermes")];
+    const exe = candidates.find((c) => existsSync(c)) ?? whichExec("hermes");
     if (!exe) {
       return {
         runtimeType: "hermes",
@@ -63,13 +71,16 @@ export class HermesRuntimeAdapter implements RuntimeAdapter {
 
     let version = "installed";
     try {
-      version = execFileSync(exe, ["--version"], {
+      const target = resolveSpawnTarget(exe, ["--version"]);
+      version = execFileSync(target.command, target.args, {
         encoding: "utf8",
         timeout: 4000,
+        shell: target.shell,
+        windowsHide: true,
         stdio: ["ignore", "pipe", "ignore"],
       })
         .trim()
-        .split("\n")[0] || "installed";
+        .split(/\r?\n/)[0] || "installed";
     } catch {
       version = "0.18.x (detected)";
     }
@@ -240,10 +251,17 @@ export class HermesRuntimeAdapter implements RuntimeAdapter {
     }
 
     // 显式附加单轮收敛约束，解决 lab 实测中等待确认未自动结束的问题
+    const maxTurns = Math.min(Math.max(2, req.maxModelCalls || 4), 6);
     const prompt =
       buildStructuredTaskPrompt(req) +
-      "\n\nCompletion Rule: Do NOT ask follow-up confirmation questions. Complete execution in one pass and output ONLY the final JSON object.";
-    const stdout = await this.runIsolated(det.executablePath, profileDir, prompt, req.timeoutSeconds);
+      "\n\nCompletion Rule: Do NOT ask follow-up confirmation questions. When verifying multiple test cases in the isolated workspace, write a single self-contained script to run all test cases in one pass so every case is dynamically verified. Output ONLY the final JSON object.";
+    const stdout = await this.runIsolated(
+      det.executablePath,
+      profileDir,
+      prompt,
+      req.timeoutSeconds,
+      maxTurns,
+    );
     return {
       output: extractJsonObject(stdout),
       estimatedModelCostMinor: 4,
@@ -255,15 +273,18 @@ export class HermesRuntimeAdapter implements RuntimeAdapter {
     profileDir: string,
     prompt: string,
     timeoutSeconds: number,
+    maxTurns = 4,
   ): Promise<string> {
     return new Promise((resolvePromise, reject) => {
       const workspaceDir = join(profileDir, "workspace");
       const realHome = homedir();
       const useSeatbelt = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec");
 
-      const args = ["chat", "-Q", "--max-turns", "2", "-q", prompt];
-      let spawnCmd = exe;
-      let spawnArgs = args;
+      const args = ["chat", "-Q", "--max-turns", String(maxTurns), "-q", prompt];
+      const baseTarget = resolveSpawnTarget(exe, args);
+      let spawnCmd = baseTarget.command;
+      let spawnArgs = baseTarget.args;
+      let useShell = baseTarget.shell;
 
       if (useSeatbelt) {
         // 真实 macOS Seatbelt OS 级内核沙箱：
@@ -294,16 +315,16 @@ export class HermesRuntimeAdapter implements RuntimeAdapter {
         ].join("\n");
         spawnCmd = "/usr/bin/sandbox-exec";
         spawnArgs = ["-p", seatbeltProfile, exe, ...args];
+        useShell = false;
       }
 
       const child = spawn(spawnCmd, spawnArgs, {
         cwd: existsSync(workspaceDir) ? workspaceDir : profileDir,
-        env: {
-          PATH: process.env.PATH ?? "/usr/bin:/bin",
-          HOME: profileDir,
+        env: buildIsolatedChildEnv(profileDir, {
           HERMES_HOME: profileDir,
-          NO_PROXY: "127.0.0.1,localhost",
-        },
+        }),
+        shell: useShell,
+        windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
 
