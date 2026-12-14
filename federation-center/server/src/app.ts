@@ -416,8 +416,8 @@ export async function startFederationCenterServer(
         const name = String(body.name ?? "").trim();
         const publicKey = String(body.public_key ?? "").trim();
         const protocolVersion = String(body.protocol_version ?? CENTER_PROTOCOL_VERSION).trim();
-        if (!enrollmentToken || !name || !publicKey) {
-          throw new CenterHttpError(422, "ERR_VALIDATION", "enrollment_token、name 与 public_key 均为必填。");
+        if (!enrollmentToken || !publicKey) {
+          throw new CenterHttpError(422, "ERR_VALIDATION", "enrollment_token 与 public_key 均为必填。");
         }
         const hub = await store.registerHubWithEnrollment({
           tokenHash: hashSecretToken(enrollmentToken),

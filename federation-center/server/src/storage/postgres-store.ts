@@ -297,10 +297,12 @@ export class PostgresFederationStore implements FederationStore {
       }
 
       const hubId = randomUUID();
+      // 优先采用管理员签发令牌时填写的备注作为 Hub 正式名称；未填写时才回退到客户端传入名
+      const finalHubName = String(enr.note ?? "").trim() || params.name.trim() || "apid-hub";
       const hubRes = await client.query(
         `INSERT INTO hubs (hub_id, federation_id, owner_id, name, public_key, protocol_version, status)
          VALUES ($1, $2, $3, $4, $5, $6, 'offline') RETURNING *`,
-        [hubId, params.federationId, String(enr.owner_id), params.name, params.publicKey, params.protocolVersion],
+        [hubId, params.federationId, String(enr.owner_id), finalHubName, params.publicKey, params.protocolVersion],
       );
       await client.query(
         "UPDATE enrollments SET used_at = NOW(), used_by_hub_id = $1 WHERE enrollment_id = $2",

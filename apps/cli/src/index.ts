@@ -615,7 +615,7 @@ async function main(): Promise<void> {
     if (sub === "register") {
       const centerUrl = String(flags.url ?? "");
       const enrollmentToken = String(flags.token ?? "");
-      const hubName = typeof flags.name === "string" ? flags.name : "apid-hub";
+      const hubName = typeof flags.name === "string" ? flags.name : "";
       if (!centerUrl || !enrollmentToken) {
         throw new Error("必须提供 --url 与 --token（从中心管理员获取的一次性注册令牌）。");
       }

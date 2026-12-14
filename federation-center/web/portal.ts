@@ -326,7 +326,7 @@ export function renderPortalHtml(federationName: string, baseUrl: string): strin
             <h2>生成一次性 Hub 注册令牌（10 分钟有效）</h2>
             <div class="grid-2">
               <div><label>所属者标识 (owner_id)</label><input id="enr-owner" value="\${esc(adminSession?.email || "")}" /></div>
-              <div><label>备注</label><input id="enr-note" placeholder="例如 mac-home / office-mac" /></div>
+              <div><label>Hub 名称（备注，注册后自动生效）</label><input id="enr-note" placeholder="例如 mac-home / office-mac" /></div>
             </div>
             <div style="margin-top:10px;"><button class="btn btn-primary" onclick="createEnrollment()">签发一次性令牌</button></div>
             <div id="enr-result"></div>

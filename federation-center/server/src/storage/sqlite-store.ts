@@ -367,6 +367,8 @@ export class SqliteFederationStore implements FederationStore {
       }
 
       const hubId = randomUUID();
+      // 优先采用管理员签发令牌时填写的备注作为 Hub 正式名称；未填写时才回退到客户端传入名
+      const finalHubName = String(enr.note ?? "").trim() || params.name.trim() || "apid-hub";
       this.db
         .prepare(`
           INSERT INTO hubs (
@@ -374,7 +376,7 @@ export class SqliteFederationStore implements FederationStore {
             catalog_revision, status, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, 0, 'offline', ?, ?)
         `)
-        .run(hubId, params.federationId, String(enr.owner_id), params.name, params.publicKey, params.protocolVersion, now, now);
+        .run(hubId, params.federationId, String(enr.owner_id), finalHubName, params.publicKey, params.protocolVersion, now, now);
 
       this.db
         .prepare("UPDATE enrollments SET used_at = ?, used_by_hub_id = ? WHERE enrollment_id = ?")

@@ -545,21 +545,27 @@ test("L3_OWNER Private Same-Owner Routing: same owner succeeds, public directory
   const clientStranger = new FederationCenterHubClient({ apidHome: strangerDir });
 
   try {
-    await clientHome.register({
+    // 客户端故意传通用名 "my-hub" / 空串，服务端应强制优先采用令牌备注作为 Hub 正式名称
+    const regHome = await clientHome.register({
       centerUrl: baseUrl,
       enrollmentToken: await issueEnrollment("alice@example.com", "alice-home"),
-      hubName: "alice-home",
+      hubName: "my-hub",
     });
-    await clientLaptop.register({
+    assert.equal(regHome.hubName, "alice-home");
+
+    const regLaptop = await clientLaptop.register({
       centerUrl: baseUrl,
       enrollmentToken: await issueEnrollment("alice@example.com", "alice-laptop"),
-      hubName: "alice-laptop",
+      hubName: "",
     });
-    await clientStranger.register({
+    assert.equal(regLaptop.hubName, "alice-laptop");
+
+    const regStranger = await clientStranger.register({
       centerUrl: baseUrl,
-      enrollmentToken: await issueEnrollment("bob@example.com", "bob-stranger"),
-      hubName: "bob-stranger",
+      enrollmentToken: await issueEnrollment("bob@example.com", ""),
+      hubName: "bob-fallback-name",
     });
+    assert.equal(regStranger.hubName, "bob-fallback-name");
 
     await clientHome.syncLocalCatalog();
     await clientHome.connect({ autoReconnect: false });
