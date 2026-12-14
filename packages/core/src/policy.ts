@@ -32,16 +32,19 @@ export function assertIsolationPublishGate(params: {
 }): void {
   const { runtimeActualTier, serviceRequiredTier, visibility, acceptMode } = params;
 
-  // L3_OWNER（机主整机全权模式）：强绑定，严禁对外联邦或公开目录开放
-  if (serviceRequiredTier === "L3_OWNER" || runtimeActualTier === "L3_OWNER") {
-    if (serviceRequiredTier !== "L3_OWNER" || runtimeActualTier !== "L3_OWNER") {
-      throw new ApidError(
-        ERROR_CODES.ERR_ISOLATION_TIER_INSUFFICIENT,
-        `L3_OWNER 整机全权运行时仅可绑定显式声明 L3_OWNER 的私有工作服务（runtime=${runtimeActualTier}, service=${serviceRequiredTier}）。`,
-        403,
-        { runtimeActualTier, serviceRequiredTier, visibility, acceptMode },
-      );
-    }
+  // 1) 权限与助手解耦：检查该助手被赋予的最高权限上限是否覆盖服务所需权限
+  if (TIER_RANK[runtimeActualTier] < TIER_RANK[serviceRequiredTier]) {
+    throw new ApidError(
+      ERROR_CODES.ERR_ISOLATION_TIER_INSUFFICIENT,
+      `该服务需要 ${serviceRequiredTier} 权限，但所选助手当前仅被授予 ${runtimeActualTier} 权限上限；请先在「本机助手」页面提升该助手的权限等级。`,
+      403,
+      { runtimeActualTier, serviceRequiredTier, visibility, acceptMode },
+    );
+  }
+
+  // 2) 服务级安全门禁（与具体选用哪个助手解耦，统一按服务声明权限强制校验）：
+  // L3_OWNER（整机全权模式）：严禁对外联邦或公开目录开放
+  if (serviceRequiredTier === "L3_OWNER") {
     if (visibility !== "private_trust_only") {
       throw new ApidError(
         ERROR_CODES.ERR_ISOLATION_TIER_INSUFFICIENT,
@@ -59,26 +62,6 @@ export function assertIsolationPublishGate(params: {
       );
     }
     return;
-  }
-
-  // 若服务要求 L2（例如要跑代码测试），但 Runtime 只能提供 L0/L1，阻断
-  if (serviceRequiredTier === "L2" && runtimeActualTier !== "L2") {
-    throw new ApidError(
-      ERROR_CODES.ERR_ISOLATION_TIER_INSUFFICIENT,
-      `服务要求 L2 OS 沙箱隔离，但当前 Runtime 仅支持 ${runtimeActualTier}，禁止发布。`,
-      403,
-      { runtimeActualTier, serviceRequiredTier, visibility, acceptMode },
-    );
-  }
-
-  // 若服务要求 L1（目录只读），但 Runtime 是 L0（无工具），阻断错配
-  if (serviceRequiredTier === "L1" && runtimeActualTier === "L0") {
-    throw new ApidError(
-      ERROR_CODES.ERR_ISOLATION_TIER_INSUFFICIENT,
-      `服务声明需要 L1 只读目录访问，但绑定 Runtime 处于 L0 纯文本无工具模式。`,
-      403,
-      { runtimeActualTier, serviceRequiredTier },
-    );
   }
 
   // 有效安全等级：L0（无工具）与 L2（OS 沙箱）对公开/联邦更安全；L1（应用层目录只读）风险最高

@@ -14,7 +14,9 @@ import {
   buildStructuredTaskPrompt,
   extractLastJsonObject,
   resolveSpawnTarget,
+  supportsOsSandbox,
   whichExec,
+  wrapWithMacOsSeatbelt,
   type ProvisionResult,
   type RuntimeAdapter,
   type RuntimeDetectResult,
@@ -83,15 +85,17 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
       version = "1.x (detected)";
     }
 
+    const supportedTiers: IsolationTier[] = supportsOsSandbox()
+      ? ["L0", "L1", "L2", "L3_OWNER"]
+      : ["L0", "L1", "L3_OWNER"];
     return {
       runtimeType: "pi",
       installed: true,
       executablePath: exe,
       version,
-      supportedTiers: ["L0"],
+      supportedTiers,
       notes: [
-        "默认提供 L0 纯文本无工具隔离（--no-builtin-tools --no-mcp + apid-inbound-guard.ts 拦截全部 tool_call）。",
-        "出站会话通过独立目录挂载 apid-mcp，不改动 ~/.pi 日常配置。",
+        "权限与助手已解耦：可根据服务配置以 L0（纯文本）、L1（只读工作区）、L2（macOS Seatbelt 沙箱）或 L3_OWNER（整机全权）模式运行。",
       ],
     };
   }
@@ -283,7 +287,7 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
       throw new ApidError(ERROR_CODES.ERR_RUNTIME_UNAVAILABLE, "本机未安装 Pi CLI。", 503);
     }
 
-    if (this.mode === "owner_full") {
+    if (this.mode === "owner_full" || req.requiredIsolationTier === "L3_OWNER") {
       const result = await this.runOwnerFullPrint(det.executablePath, req);
       return {
         output: result,
@@ -293,16 +297,17 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
 
     const profileDir = this.profileDir ?? "";
     const guardPath = join(profileDir, "extensions", "apid-inbound-guard.ts");
-    if (!profileDir || !existsSync(guardPath)) {
-      throw new ApidError(ERROR_CODES.ERR_RUNTIME_UNAVAILABLE, "Pi 隔离守护扩展缺失。", 503);
+    if (!profileDir || !existsSync(profileDir)) {
+      throw new ApidError(ERROR_CODES.ERR_RUNTIME_UNAVAILABLE, "Pi 隔离目录缺失。", 503);
     }
 
     const prompt = buildStructuredTaskPrompt(req);
-    const stdout = await this.runIsolatedPrint(
+    const stdout = await this.runTieredPrint(
       det.executablePath,
       profileDir,
       guardPath,
       prompt,
+      req.requiredIsolationTier,
       req.timeoutSeconds,
     );
     const parsed = extractJsonObject(stdout);
@@ -389,32 +394,76 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     });
   }
 
-  private runIsolatedPrint(
+  private runTieredPrint(
     exe: string,
     profileDir: string,
     guardPath: string,
     prompt: string,
+    tier: IsolationTier,
     timeoutSeconds: number,
   ): Promise<string> {
     return new Promise((resolvePromise, reject) => {
       const workspaceDir = join(profileDir, "workspace");
-      const target = resolveSpawnTarget(exe, [
-        "--no-tools",
-        "--no-extensions",
-        "--no-session",
-        "--agent-dir",
-        profileDir,
-        "-e",
-        guardPath,
-        "-p",
-        prompt,
-      ]);
-      const child = spawn(target.command, target.args, {
+      let piArgs: string[];
+      if (tier === "L2") {
+        // L2 独立沙箱模式：允许 Pi 在隔离工作区与 /tmp 内使用文件与命令工具，由 OS Seatbelt 物理锁死宿主机
+        piArgs = [
+          "--tools",
+          "read,write,edit,bash,grep,find,ls",
+          "--no-extensions",
+          "--no-session",
+          "--agent-dir",
+          profileDir,
+          "-p",
+          prompt,
+        ];
+      } else if (tier === "L1") {
+        // L1 只读目录模式：仅开放只读浏览工具
+        piArgs = [
+          "--tools",
+          "read,grep,find,ls",
+          "--no-extensions",
+          "--no-session",
+          "--agent-dir",
+          profileDir,
+          "-p",
+          prompt,
+        ];
+      } else {
+        // L0 安全文字模式：禁用所有工具并加载 apid-inbound-guard 拦截器
+        piArgs = [
+          "--no-tools",
+          "--no-extensions",
+          "--no-session",
+          "--agent-dir",
+          profileDir,
+          ...(existsSync(guardPath) ? ["-e", guardPath] : []),
+          "-p",
+          prompt,
+        ];
+      }
+
+      const target = resolveSpawnTarget(exe, piArgs);
+      let spawnCmd = target.command;
+      let spawnArgs = target.args;
+      let useShell = target.shell;
+
+      if (tier === "L2") {
+        const sb = wrapWithMacOsSeatbelt(spawnCmd, spawnArgs, {
+          profileDir,
+          extraReadPaths: [join(homedir(), ".pi", "agent", "bin")],
+        });
+        spawnCmd = sb.command;
+        spawnArgs = sb.args;
+        if (sb.sandboxed) useShell = false;
+      }
+
+      const child = spawn(spawnCmd, spawnArgs, {
         cwd: existsSync(workspaceDir) ? workspaceDir : profileDir,
         env: buildIsolatedChildEnv(profileDir, {
           PI_CODING_AGENT_DIR: profileDir,
         }),
-        shell: target.shell,
+        shell: useShell,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });

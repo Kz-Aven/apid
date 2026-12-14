@@ -1,5 +1,5 @@
 export type IsolationTier = "L0" | "L1" | "L2" | "L3_OWNER";
-export type RuntimeType = "dsh" | "pi" | "hermes" | "mock";
+export type RuntimeType = "dsh" | "pi" | "hermes" | "codex" | "antigravity" | "workbuddy" | "mock";
 export type VisibilityScope = "private_trust_only" | "federated" | "public_directory";
 export type AcceptMode = "manual_only" | "auto_trusted" | "auto_trusted_and_federated" | "auto_all";
 export type IdentityStatus = "uninitialized" | "ready" | "published" | "paused" | "revoked";

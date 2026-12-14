@@ -14,7 +14,9 @@ import {
   buildStructuredTaskPrompt,
   extractLastJsonObject,
   resolveSpawnTarget,
+  supportsOsSandbox,
   whichExec,
+  wrapWithMacOsSeatbelt,
   type ProvisionResult,
   type RuntimeAdapter,
   type RuntimeDetectResult,
@@ -85,15 +87,17 @@ export class HermesRuntimeAdapter implements RuntimeAdapter {
       version = "0.18.x (detected)";
     }
 
+    const supportedTiers: IsolationTier[] = supportsOsSandbox()
+      ? ["L0", "L1", "L2", "L3_OWNER"]
+      : ["L0", "L1", "L3_OWNER"];
     return {
       runtimeType: "hermes",
       installed: true,
       executablePath: exe,
       version,
-      supportedTiers: ["L0", "L2"],
+      supportedTiers,
       notes: [
-        "配合 ANet exec 后端运行于 macOS Seatbelt OS 沙箱（L2 隔离），可安全执行隔离代码测试。",
-        "已生成镜像脚本以规避 ANet 沙箱禁止访问 ~/.hermes 的限制。",
+        "权限与助手已解耦：可按需授予 L0（纯文本）、L1（只读目录）、L2（macOS Seatbelt 沙箱）或 L3_OWNER（整机全权）权限。",
       ],
     };
   }
@@ -259,11 +263,25 @@ export class HermesRuntimeAdapter implements RuntimeAdapter {
       det.executablePath,
       profileDir,
       prompt,
+      req.requiredIsolationTier,
       req.timeoutSeconds,
       maxTurns,
+      typeof req.input.cwd === "string" ? req.input.cwd : undefined,
     );
+    const parsed = extractLastJsonObject(stdout);
+    if (!parsed && req.requiredIsolationTier === "L3_OWNER") {
+      const cleaned = stdout.replace(/\u001b\[[0-9;]*m/g, "").trim();
+      return {
+        output: {
+          status: "completed",
+          summary: cleaned.slice(0, 500) || "任务已完成。",
+          output: cleaned.slice(0, 28_000) || "(无输出)",
+        },
+        estimatedModelCostMinor: 6,
+      };
+    }
     return {
-      output: extractJsonObject(stdout),
+      output: parsed ?? extractJsonObject(stdout),
       estimatedModelCostMinor: 4,
     };
   }
@@ -272,57 +290,47 @@ export class HermesRuntimeAdapter implements RuntimeAdapter {
     exe: string,
     profileDir: string,
     prompt: string,
+    tier: IsolationTier,
     timeoutSeconds: number,
     maxTurns = 4,
+    requestedCwd?: string,
   ): Promise<string> {
     return new Promise((resolvePromise, reject) => {
       const workspaceDir = join(profileDir, "workspace");
       const realHome = homedir();
-      const useSeatbelt = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec");
-
+      const isOwnerFull = tier === "L3_OWNER";
       const args = ["chat", "-Q", "--max-turns", String(maxTurns), "-q", prompt];
       const baseTarget = resolveSpawnTarget(exe, args);
       let spawnCmd = baseTarget.command;
       let spawnArgs = baseTarget.args;
       let useShell = baseTarget.shell;
 
-      if (useSeatbelt) {
-        // 真实 macOS Seatbelt OS 级内核沙箱：
-        // 1. 默认禁止读取用户主目录（含 ~/Desktop、~/.ssh、~/.dsh、~/.pi、项目父仓库）
-        // 2. 仅允许读写隔离 profileDir/workspace 与 /tmp
-        // 3. 仅允许读 Hermes 可执行程序及其 venv
-        // 4. 禁止除本地回环（模型网关）之外的任意外网出站
-        const escapeSb = (p: string) => p.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-        const seatbeltProfile = [
-          "(version 1)",
-          "(allow default)",
-          `(deny file-read-data (subpath "${escapeSb(realHome)}"))`,
-          "(allow file-read-metadata)",
-          `(allow file-read-data (subpath "${escapeSb(profileDir)}"))`,
-          `(allow file-read-data (subpath "${escapeSb(join(realHome, ".local"))}"))`,
-          `(allow file-read-data (subpath "${escapeSb(join(realHome, ".hermes", "hermes-agent"))}"))`,
-          `(allow file-read-data (subpath "${escapeSb(join(realHome, ".nvm"))}"))`,
-          "(deny file-write*)",
-          `(allow file-write* (subpath "${escapeSb(profileDir)}"))`,
-          '(allow file-write* (subpath "/tmp"))',
-          '(allow file-write* (subpath "/private/tmp"))',
-          '(allow file-write* (subpath "/var/folders"))',
-          '(allow file-write* (subpath "/private/var/folders"))',
-          '(allow file-write* (literal "/dev/null"))',
-          "(deny network-outbound)",
-          '(allow network-outbound (remote ip "localhost:*"))',
-          '(allow network-outbound (remote unix-socket))',
-        ].join("\n");
-        spawnCmd = "/usr/bin/sandbox-exec";
-        spawnArgs = ["-p", seatbeltProfile, exe, ...args];
-        useShell = false;
+      if (!isOwnerFull && supportsOsSandbox()) {
+        const sb = wrapWithMacOsSeatbelt(exe, args, {
+          profileDir,
+          extraReadPaths: [join(realHome, ".hermes", "hermes-agent")],
+        });
+        spawnCmd = sb.command;
+        spawnArgs = sb.args;
+        if (sb.sandboxed) useShell = false;
       }
 
+      const workingDir =
+        isOwnerFull && requestedCwd && existsSync(requestedCwd)
+          ? requestedCwd
+          : isOwnerFull
+            ? realHome
+            : existsSync(workspaceDir)
+              ? workspaceDir
+              : profileDir;
+
       const child = spawn(spawnCmd, spawnArgs, {
-        cwd: existsSync(workspaceDir) ? workspaceDir : profileDir,
-        env: buildIsolatedChildEnv(profileDir, {
-          HERMES_HOME: profileDir,
-        }),
+        cwd: workingDir,
+        env: isOwnerFull
+          ? { ...process.env }
+          : buildIsolatedChildEnv(profileDir, {
+              HERMES_HOME: profileDir,
+            }),
         shell: useShell,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],

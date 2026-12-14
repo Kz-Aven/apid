@@ -31,6 +31,9 @@ import { SimulatedRuntimeExecutor } from "../../../packages/runtime-adapters/com
 import { DshRuntimeAdapter } from "../../../packages/runtime-adapters/dsh/src/index.ts";
 import { PiRuntimeAdapter } from "../../../packages/runtime-adapters/pi/src/index.ts";
 import { HermesRuntimeAdapter } from "../../../packages/runtime-adapters/hermes/src/index.ts";
+import { CodexRuntimeAdapter } from "../../../packages/runtime-adapters/codex/src/index.ts";
+import { AntigravityRuntimeAdapter } from "../../../packages/runtime-adapters/antigravity/src/index.ts";
+import { WorkBuddyRuntimeAdapter } from "../../../packages/runtime-adapters/workbuddy/src/index.ts";
 import { exportPublicProfileBundle } from "../../../packages/profile-renderer/src/index.ts";
 import {
   FederationCenterHubClient,
@@ -74,8 +77,8 @@ function printHelp(): void {
 用法:
   apid init [--name "My Agent"] [--headline "..."]      初始化 ~/.apid (0700)、SQLite 与唯一加密身份 (AID)
   apid status                                           查看本机 AID、Daemon、ANet、Tailscale 与 Runtime 状态
-  apid runtime detect                                   检测本机已安装的 DSH / Pi / Hermes 版本
-  apid runtime add <dsh|pi|pi-owner|hermes>             创建隔离目录（或 pi-owner 机主全权绑定）并注册 Runtime
+  apid runtime detect                                   检测本机已安装的 6 大助手（Pi / DSH / Hermes / Codex / Antigravity / WorkBuddy）
+  apid runtime add <pi|dsh|hermes|codex|antigravity|workbuddy> [--tier L0|L1|L2|L3_OWNER]  启用助手并赋予最高权限等级
   apid runtime doctor                                   核查隔离目录、Unix Socket 权限与兼容状态
   apid profile edit --name ... [--headline ...] [--bio ...] [--domains a,b] [--languages zh-CN,en]
   apid profile export [--out <dir>]                     导出单文件公开名片 index.html 与签名 profile.json
@@ -99,9 +102,9 @@ function printHelp(): void {
   apid center connect                                   建立出站 WSS 长连接并持续接收跨网络任务
   apid center discover [--q <关键词>] [--tag <标签>]    搜索公网联邦中心的公开 Agent 与服务
   apid center invoke --service-id <uuid> --input <json> 向公网联邦中心提交跨 Hub 任务并等待结果
-  apid mcp install <pi|dsh|hermes|all>                  为本机日常 Agent 备份并挂载 apid MCP Server
+  apid mcp install <pi|dsh|hermes|codex|antigravity|workbuddy|all>  为本机日常 Agent 备份并挂载 apid MCP Server
   apid mcp print                                        打印适用于三方 Agent 的通用 MCP JSON/YAML 配置
-  apid start [--simulated] [--no-center]                后台启动单闸门守护进程（已绑定联邦中心时自动托管 WSS 长连接）
+  apid start [--simulated] [--no-center] [--no-web] [--web-port 18520]  后台启动单闸门守护进程（默认托管联邦 WSS 与本机管理页）
   apid web [--port 18520]                               启动仅限 127.0.0.1 访问的 4 页本地 Web 控制台
   apid stop                                             停止后台守护进程
   apid uninstall --yes                                  删除隔离目录 ~/.apid（绝不碰原有 Agent 配置）
@@ -116,8 +119,16 @@ function getAdapter(type: string) {
       return new PiRuntimeAdapter();
     case "hermes":
       return new HermesRuntimeAdapter();
+    case "codex":
+      return new CodexRuntimeAdapter();
+    case "antigravity":
+      return new AntigravityRuntimeAdapter();
+    case "workbuddy":
+      return new WorkBuddyRuntimeAdapter();
     default:
-      throw new Error(`不支持的 Runtime 类型：${type}（支持 dsh / pi / hermes）`);
+      throw new Error(
+        `不支持的 Runtime 类型：${type}（支持 pi / dsh / hermes / codex / antigravity / workbuddy）`,
+      );
   }
 }
 
@@ -255,7 +266,9 @@ async function main(): Promise<void> {
 
   if (cmd === "runtime") {
     if (sub === "detect") {
-      const results = ["dsh", "pi", "hermes"].map((t) => getAdapter(t).detect());
+      const results = ["pi", "dsh", "hermes", "codex", "antigravity", "workbuddy"].map((t) =>
+        getAdapter(t).detect(),
+      );
       console.log(JSON.stringify(results, null, 2));
       return;
     }
@@ -289,12 +302,16 @@ async function main(): Promise<void> {
         const adapter = getAdapter(arg3);
         const detect = adapter.detect();
         const prov = adapter.provisionIsolatedProfile(paths, identity.aid);
+        const grantedTier =
+          typeof flags.tier === "string" && ["L0", "L1", "L2", "L3_OWNER"].includes(flags.tier)
+            ? (flags.tier as "L0" | "L1" | "L2" | "L3_OWNER")
+            : prov.maxIsolationTier;
         const health = adapter.health(prov.profileDir);
         db.upsertRuntimeBinding({
           bindingId: prov.bindingId,
           aid: identity.aid,
           runtimeType: prov.runtimeType,
-          maxIsolationTier: prov.maxIsolationTier,
+          maxIsolationTier: grantedTier,
           profileDir: prov.profileDir,
           executablePath: detect.executablePath,
           version: detect.version,
@@ -302,7 +319,9 @@ async function main(): Promise<void> {
           lastCheckedAt: health.checkedAt,
           metadata: { untouchedPersonalDir: prov.untouchedPersonalDir },
         });
-        console.log(JSON.stringify({ ok: true, detect, provision: prov, health }, null, 2));
+        console.log(
+          JSON.stringify({ ok: true, detect, provision: { ...prov, maxIsolationTier: grantedTier }, health }, null, 2),
+        );
       } finally {
         db.close();
       }
@@ -711,8 +730,10 @@ async function main(): Promise<void> {
 
     if (sub === "install") {
       const target = (arg3 ?? "all") as McpInstallTarget;
-      if (!["pi", "dsh", "hermes", "all"].includes(target)) {
-        throw new Error(`不支持的 MCP 安装目标：${target}（支持 pi / dsh / hermes / all）`);
+      if (!["pi", "dsh", "hermes", "codex", "antigravity", "workbuddy", "all"].includes(target)) {
+        throw new Error(
+          `不支持的 MCP 安装目标：${target}（支持 pi / dsh / hermes / codex / antigravity / workbuddy / all）`,
+        );
       }
       const results = installMcpForTargets(target, opts);
       console.log(
@@ -830,10 +851,12 @@ async function main(): Promise<void> {
         APID_HOME: paths.root,
         ...(flags.simulated ? { APID_SIMULATED_RUNTIMES: "1" } : {}),
         ...(flags["no-center"] ? { APID_DISABLE_CENTER_AUTO_CONNECT: "1" } : {}),
+        ...(flags["no-web"] ? { APID_DISABLE_WEB: "1" } : {}),
+        ...(typeof flags["web-port"] === "string" ? { APID_WEB_PORT: flags["web-port"] } : {}),
       },
     });
     child.unref();
-    // Wait briefly for Unix socket / Windows Named Pipe readiness (and optional center auto-connect)
+    // Wait briefly for Unix socket / Windows Named Pipe readiness (and optional center auto-connect + local web)
     for (let i = 0; i < 20; i++) {
       if (isGatewaySocketAvailable(paths)) break;
       await new Promise((r) => setTimeout(r, 150));
@@ -841,8 +864,8 @@ async function main(): Promise<void> {
     const centerBinding = loadCenterBinding(paths);
     let health: Record<string, unknown> | null = null;
     if (isGatewaySocketAvailable(paths)) {
-      // 若已配置中心，给自动建连留短暂握手窗口以便立即汇报在线态
-      const waitChecks = centerBinding && !flags["no-center"] ? 12 : 1;
+      // 若已配置中心，给自动建连留短暂握手窗口以便立即汇报在线态与管理页地址
+      const waitChecks = centerBinding && !flags["no-center"] ? 14 : 4;
       for (let i = 0; i < waitChecks; i++) {
         try {
           const resp = await requestGatewayOverUnixSocket<Record<string, unknown>>(
@@ -851,7 +874,12 @@ async function main(): Promise<void> {
             "/healthz",
           );
           health = resp.data;
-          if ((health.center as { connected?: boolean } | undefined)?.connected) break;
+          const webReady = flags["no-web"] || Boolean((health.web as { running?: boolean } | undefined)?.running);
+          const centerReady =
+            !centerBinding ||
+            Boolean(flags["no-center"]) ||
+            Boolean((health.center as { connected?: boolean } | undefined)?.connected);
+          if (webReady && centerReady) break;
         } catch {
           // retry briefly
         }
@@ -863,6 +891,7 @@ async function main(): Promise<void> {
         ok: isGatewaySocketAvailable(paths),
         pid: child.pid,
         socketPath: paths.gatewaySocketPath,
+        ...(health?.web ? { web: health.web } : {}),
         ...(health?.center ? { center: health.center } : {}),
       }),
     );
@@ -883,6 +912,7 @@ async function main(): Promise<void> {
       rmSync(paths.daemonPidPath, { force: true });
     }
     rmSync(paths.gatewayReadyPath, { force: true });
+    rmSync(join(paths.runDir, "web.json"), { force: true });
     if (!isWindowsNamedPipePath(paths.gatewaySocketPath)) {
       rmSync(paths.gatewaySocketPath, { force: true });
     }

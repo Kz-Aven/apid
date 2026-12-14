@@ -2,7 +2,14 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-export type McpInstallTarget = "pi" | "dsh" | "hermes" | "all";
+export type McpInstallTarget =
+  | "pi"
+  | "dsh"
+  | "hermes"
+  | "codex"
+  | "antigravity"
+  | "workbuddy"
+  | "all";
 
 export interface McpInstallOptions {
   nodePath: string;
@@ -12,7 +19,7 @@ export interface McpInstallOptions {
 }
 
 export interface McpInstallItemResult {
-  agent: "pi" | "dsh" | "hermes";
+  agent: "pi" | "dsh" | "hermes" | "codex" | "antigravity" | "workbuddy";
   configPath: string;
   backupPath?: string;
   action: "installed" | "updated" | "skipped";
@@ -46,6 +53,7 @@ export function buildMcpSnippets(opts: McpInstallOptions): {
   piJson: Record<string, unknown>;
   hermesYaml: string;
   dshYaml: string;
+  codexToml: string;
 } {
   const args = buildMcpArgs(opts);
   const genericServer = {
@@ -81,19 +89,40 @@ export function buildMcpSnippets(opts: McpInstallOptions): {
     "# apid-mcp:end",
   ].join("\n");
 
+  const codexToml = [
+    "# apid-mcp:start",
+    "[mcp_servers.apid]",
+    `command = ${JSON.stringify(opts.nodePath)}`,
+    `args = [${args.map((a) => JSON.stringify(a)).join(", ")}]`,
+    "# apid-mcp:end",
+  ].join("\n");
+
   return {
     genericJson: { mcpServers: { apid: genericServer } },
     piJson: { mcpServers: { apid: piServer } },
     hermesYaml,
     dshYaml,
+    codexToml,
   };
 }
 
-export function installPiMcp(opts: McpInstallOptions): McpInstallItemResult {
-  const home = opts.homeDir ?? homedir();
-  const configPath = join(home, ".pi", "agent", "mcp.json");
+function installJsonMcpFile(params: {
+  agent: "pi" | "antigravity" | "workbuddy";
+  configPath: string;
+  opts: McpInstallOptions;
+  createIfMissing: boolean;
+  includeToolExposure?: boolean;
+}): McpInstallItemResult {
+  const { agent, configPath, opts, createIfMissing, includeToolExposure } = params;
+  if (!existsSync(configPath) && !createIfMissing) {
+    return {
+      agent,
+      configPath,
+      action: "skipped",
+      reason: `未检测到 ${configPath}`,
+    };
+  }
   mkdirSync(dirname(configPath), { recursive: true });
-
   const backupPath = ensureBackup(configPath);
   let data: Record<string, unknown> = {};
   if (existsSync(configPath)) {
@@ -113,13 +142,83 @@ export function installPiMcp(opts: McpInstallOptions): McpInstallItemResult {
     env: {
       APID_HOME: opts.apidHome,
     },
-    toolExposure: APID_DIRECT_TOOLS,
+    ...(includeToolExposure ? { toolExposure: APID_DIRECT_TOOLS } : {}),
   };
   data.mcpServers = existingServers;
   writeFileSync(configPath, JSON.stringify(data, null, 2) + "\n", "utf8");
 
   return {
+    agent,
+    configPath,
+    ...(backupPath ? { backupPath } : {}),
+    action: existed ? "updated" : "installed",
+  };
+}
+
+export function installPiMcp(opts: McpInstallOptions): McpInstallItemResult {
+  const home = opts.homeDir ?? homedir();
+  return installJsonMcpFile({
     agent: "pi",
+    configPath: join(home, ".pi", "agent", "mcp.json"),
+    opts,
+    createIfMissing: true,
+    includeToolExposure: true,
+  });
+}
+
+export function installAntigravityMcp(opts: McpInstallOptions): McpInstallItemResult {
+  const home = opts.homeDir ?? homedir();
+  return installJsonMcpFile({
+    agent: "antigravity",
+    configPath: join(home, ".gemini", "settings.json"),
+    opts,
+    createIfMissing: false,
+  });
+}
+
+export function installWorkBuddyMcp(opts: McpInstallOptions): McpInstallItemResult {
+  const home = opts.homeDir ?? homedir();
+  return installJsonMcpFile({
+    agent: "workbuddy",
+    configPath: join(home, ".workbuddy", "mcp.json"),
+    opts,
+    createIfMissing: false,
+  });
+}
+
+export function installCodexMcp(opts: McpInstallOptions): McpInstallItemResult {
+  const home = opts.homeDir ?? homedir();
+  const configPath = join(home, ".codex", "config.toml");
+  if (!existsSync(configPath)) {
+    return {
+      agent: "codex",
+      configPath,
+      action: "skipped",
+      reason: "未检测到 ~/.codex/config.toml",
+    };
+  }
+  const backupPath = ensureBackup(configPath);
+  const raw = readFileSync(configPath, "utf8");
+  const block = buildMcpSnippets(opts).codexToml;
+  const markerRe = /# apid-mcp:start[\s\S]*?# apid-mcp:end/;
+  const sectionRe = /\[mcp_servers\.apid\][\s\S]*?(?=\n\[|$)/;
+
+  let existed = false;
+  let nextContent: string;
+  if (markerRe.test(raw)) {
+    existed = true;
+    nextContent = raw.replace(markerRe, block);
+  } else if (sectionRe.test(raw)) {
+    existed = true;
+    nextContent = raw.replace(sectionRe, block);
+  } else {
+    const trimmed = raw.replace(/\s+$/, "");
+    nextContent = `${trimmed}\n\n${block}\n`;
+  }
+  writeFileSync(configPath, nextContent.replace(/\n*$/, "\n"), "utf8");
+
+  return {
+    agent: "codex",
     configPath,
     ...(backupPath ? { backupPath } : {}),
     action: existed ? "updated" : "installed",
@@ -157,10 +256,7 @@ export function installHermesMcp(opts: McpInstallOptions): McpInstallItemResult 
     const nextContent = `${trimmed}\n\nmcp_servers:\n${apidEntryLines.join("\n")}\n`;
     writeFileSync(configPath, nextContent, "utf8");
   } else {
-    // 若原先是 mcp_servers: {} 则展开为块级映射
     lines[mcpHeaderIdx] = "mcp_servers:";
-
-    // 定位 mcp_servers 顶层块结束行
     let blockEndIdx = lines.length;
     for (let i = mcpHeaderIdx + 1; i < lines.length; i++) {
       const line = lines[i];
@@ -170,7 +266,6 @@ export function installHermesMcp(opts: McpInstallOptions): McpInstallItemResult 
       }
     }
 
-    // 检查块内是否已有 apid: 条目
     let apidStartIdx = -1;
     let apidEndIdx = -1;
     for (let i = mcpHeaderIdx + 1; i < blockEndIdx; i++) {
@@ -191,7 +286,6 @@ export function installHermesMcp(opts: McpInstallOptions): McpInstallItemResult 
       existed = true;
       lines.splice(apidStartIdx, apidEndIdx - apidStartIdx, ...apidEntryLines);
     } else {
-      // 插入到最后一个非空子条目之后（保留块尾空行）
       let insertIdx = blockEndIdx;
       while (insertIdx > mcpHeaderIdx + 1 && lines[insertIdx - 1].trim() === "") {
         insertIdx--;
@@ -260,14 +354,11 @@ export function installMcpForTargets(
   opts: McpInstallOptions,
 ): McpInstallItemResult[] {
   const out: McpInstallItemResult[] = [];
-  if (target === "pi" || target === "all") {
-    out.push(installPiMcp(opts));
-  }
-  if (target === "dsh" || target === "all") {
-    out.push(...installDshMcp(opts));
-  }
-  if (target === "hermes" || target === "all") {
-    out.push(installHermesMcp(opts));
-  }
+  if (target === "pi" || target === "all") out.push(installPiMcp(opts));
+  if (target === "dsh" || target === "all") out.push(...installDshMcp(opts));
+  if (target === "hermes" || target === "all") out.push(installHermesMcp(opts));
+  if (target === "codex" || target === "all") out.push(installCodexMcp(opts));
+  if (target === "antigravity" || target === "all") out.push(installAntigravityMcp(opts));
+  if (target === "workbuddy" || target === "all") out.push(installWorkBuddyMcp(opts));
   return out;
 }

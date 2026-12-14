@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type {
   IsolationTier,
   RuntimeType,
@@ -161,6 +162,57 @@ export function buildIsolatedChildEnv(
     env.HOMEPATH = profileDir;
   }
   return { ...env, ...extraEnv };
+}
+
+export function supportsOsSandbox(): boolean {
+  return process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec");
+}
+
+/**
+ * 统一的 macOS Seatbelt OS 级内核沙箱包装器（可供任意 CLI 助手按需开启 L2 沙箱模式，实现权限与助手彻底解耦）：
+ * 1. 禁止读取用户主目录（含 ~/Desktop、~/.ssh、私人代码仓）
+ * 2. 仅允许读写隔离 profileDir 与 /tmp
+ * 3. 仅允许读取运行时自身程序目录（extraReadPaths）
+ * 4. 禁止除本地回环（模型网关）之外的外网出站
+ */
+export function wrapWithMacOsSeatbelt(
+  command: string,
+  args: string[],
+  options: { profileDir: string; extraReadPaths?: string[] },
+): { command: string; args: string[]; sandboxed: boolean } {
+  if (!supportsOsSandbox()) {
+    return { command, args, sandboxed: false };
+  }
+  const realHome = homedir();
+  const escapeSb = (p: string) => p.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const readPaths = [
+    options.profileDir,
+    join(realHome, ".local"),
+    join(realHome, ".nvm"),
+    ...(options.extraReadPaths ?? []),
+  ];
+  const seatbeltProfile = [
+    "(version 1)",
+    "(allow default)",
+    `(deny file-read-data (subpath "${escapeSb(realHome)}"))`,
+    "(allow file-read-metadata)",
+    ...readPaths.map((p) => `(allow file-read-data (subpath "${escapeSb(p)}"))`),
+    "(deny file-write*)",
+    `(allow file-write* (subpath "${escapeSb(options.profileDir)}"))`,
+    '(allow file-write* (subpath "/tmp"))',
+    '(allow file-write* (subpath "/private/tmp"))',
+    '(allow file-write* (subpath "/var/folders"))',
+    '(allow file-write* (subpath "/private/var/folders"))',
+    '(allow file-write* (literal "/dev/null"))',
+    "(deny network-outbound)",
+    '(allow network-outbound (remote ip "localhost:*"))',
+    '(allow network-outbound (remote unix-socket))',
+  ].join("\n");
+  return {
+    command: "/usr/bin/sandbox-exec",
+    args: ["-p", seatbeltProfile, command, ...args],
+    sandboxed: true,
+  };
 }
 
 export function buildStructuredTaskPrompt(req: RuntimeExecuteRequest): string {
@@ -326,10 +378,20 @@ export class SimulatedRuntimeExecutor implements RuntimeExecutor {
       };
     }
 
-    // 针对 text-analyzer 模板提供确定性分析
+    // 针对 text-analyzer 或自定义文字服务模板提供确定性分析
     if (typeof req.input.text === "string") {
       const text = req.input.text;
       const words = text.trim().split(/\s+/).filter(Boolean);
+      if (req.outputSchema.required?.includes("result")) {
+        return {
+          output: {
+            summary: `[simulated] 文本处理完成，共 ${text.length} 字符。`,
+            result: `已按规则处理输入内容（共 ${words.length} 词段）。`,
+          },
+          estimatedModelCostMinor: 1,
+          simulated: true,
+        };
+      }
       return {
         output: {
           summary: `[simulated] 文本分析完成，共 ${text.length} 字符 / ${words.length} 词段。`,

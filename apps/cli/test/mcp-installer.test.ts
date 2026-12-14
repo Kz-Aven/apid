@@ -24,6 +24,8 @@ import {
   FederationCenterHubClient,
 } from "../../../packages/network-drivers/federation-center/src/index.ts";
 import { verifyReceiptIntegrity } from "../../mcp-server/src/index.ts";
+import { startGatewayDaemon } from "../../daemon/src/server.ts";
+import { startLocalWebServer } from "../../local-web/src/server.ts";
 
 test("installMcpForTargets backs up configs, preserves existing entries, and is idempotent", () => {
   const fakeHome = mkdtempSync(join(tmpdir(), "apid-mcp-install-"));
@@ -82,6 +84,50 @@ test("installMcpForTargets backs up configs, preserves existing entries, and is 
       ].join("\n"),
     );
 
+    const codexPath = join(fakeHome, ".codex", "config.toml");
+    mkdirSync(join(fakeHome, ".codex"), { recursive: true });
+    writeFileSync(
+      codexPath,
+      [
+        'model = "gpt-5.4"',
+        "",
+        "[mcp_servers.shared_memory]",
+        'command = "/usr/bin/python3"',
+        'args = ["/tmp/mem.py"]',
+        "",
+      ].join("\n"),
+    );
+
+    const agyPath = join(fakeHome, ".gemini", "settings.json");
+    mkdirSync(join(fakeHome, ".gemini"), { recursive: true });
+    writeFileSync(
+      agyPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            "shared-memory": { command: "/usr/bin/python3", args: ["/tmp/mem.py"] },
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+
+    const wbPath = join(fakeHome, ".workbuddy", "mcp.json");
+    mkdirSync(join(fakeHome, ".workbuddy"), { recursive: true });
+    writeFileSync(
+      wbPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            "shared-memory": { command: "/usr/bin/python3", args: ["/tmp/mem.py"] },
+          },
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+
     const opts = {
       nodePath: "/opt/node/bin/node",
       mcpServerEntry: "/opt/apid/apps/mcp-server/src/index.ts",
@@ -97,11 +143,17 @@ test("installMcpForTargets backs up configs, preserves existing entries, and is 
       first.find((r) => r.configPath === dshDesktopPath)?.action,
       "installed",
     );
+    assert.equal(first.find((r) => r.agent === "codex")?.action, "installed");
+    assert.equal(first.find((r) => r.agent === "antigravity")?.action, "installed");
+    assert.equal(first.find((r) => r.agent === "workbuddy")?.action, "installed");
 
     // 核查备份与内容保留
     assert.ok(existsSync(`${piPath}.bak-before-apid-mcp`));
     assert.ok(existsSync(`${hermesPath}.bak-before-apid-mcp`));
     assert.ok(existsSync(`${dshDesktopPath}.bak-before-apid-mcp`));
+    assert.ok(existsSync(`${codexPath}.bak-before-apid-mcp`));
+    assert.ok(existsSync(`${agyPath}.bak-before-apid-mcp`));
+    assert.ok(existsSync(`${wbPath}.bak-before-apid-mcp`));
 
     const piJson = JSON.parse(readFileSync(piPath, "utf8")) as {
       mcpServers: Record<string, { command: string; args: string[]; toolExposure?: Record<string, string> }>;
@@ -125,6 +177,18 @@ test("installMcpForTargets backs up configs, preserves existing entries, and is 
     assert.ok(dshText.includes("# apid-mcp:start"));
     assert.ok(dshText.includes('serverName: "apid"'));
 
+    const codexText = readFileSync(codexPath, "utf8");
+    assert.ok(codexText.includes("[mcp_servers.shared_memory]"));
+    assert.ok(codexText.includes("[mcp_servers.apid]"));
+
+    const agyJson = JSON.parse(readFileSync(agyPath, "utf8")) as { mcpServers: Record<string, { command: string }> };
+    assert.ok(agyJson.mcpServers["shared-memory"]);
+    assert.equal(agyJson.mcpServers.apid.command, "/opt/node/bin/node");
+
+    const wbJson = JSON.parse(readFileSync(wbPath, "utf8")) as { mcpServers: Record<string, { command: string }> };
+    assert.ok(wbJson.mcpServers["shared-memory"]);
+    assert.equal(wbJson.mcpServers.apid.command, "/opt/node/bin/node");
+
     // 幂等二次运行：应走 updated 且不产生重复块
     const second = installMcpForTargets("all", {
       ...opts,
@@ -133,6 +197,9 @@ test("installMcpForTargets backs up configs, preserves existing entries, and is 
     assert.equal(second.find((r) => r.agent === "pi")?.action, "updated");
     assert.equal(second.find((r) => r.agent === "hermes")?.action, "updated");
     assert.equal(second.find((r) => r.configPath === dshDesktopPath)?.action, "updated");
+    assert.equal(second.find((r) => r.agent === "codex")?.action, "updated");
+    assert.equal(second.find((r) => r.agent === "antigravity")?.action, "updated");
+    assert.equal(second.find((r) => r.agent === "workbuddy")?.action, "updated");
 
     const hermesText2 = readFileSync(hermesPath, "utf8");
     assert.equal(hermesText2.match(/^  apid:/gm)?.length, 1);
@@ -141,6 +208,10 @@ test("installMcpForTargets backs up configs, preserves existing entries, and is 
     const dshText2 = readFileSync(dshDesktopPath, "utf8");
     assert.equal(dshText2.match(/# apid-mcp:start/g)?.length, 1);
     assert.ok(dshText2.includes("/opt/apid/.apid-v2"));
+
+    const codexText2 = readFileSync(codexPath, "utf8");
+    assert.equal(codexText2.match(/\[mcp_servers\.apid\]/g)?.length, 1);
+    assert.ok(codexText2.includes("/opt/apid/.apid-v2"));
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }
@@ -516,15 +587,230 @@ test("L3_OWNER publish gate blocks public_directory and federated and allows pri
     /private_trust_only/,
   );
 
-  // 禁止：L3_OWNER 运行时误绑到 L0 公开服务
+  // 解耦权限模型：授予 L3_OWNER 上限的助手可以按严格 L0 模式运行公开服务
+  assert.doesNotThrow(() =>
+    assertIsolationPublishGate({
+      runtimeActualTier: "L3_OWNER",
+      serviceRequiredTier: "L0",
+      visibility: "public_directory",
+      acceptMode: "auto_all",
+    }),
+  );
+
+  // 禁止：低权限上限（L0）的助手越权执行高权限服务（L2 / L3_OWNER）
   assert.throws(
     () =>
       assertIsolationPublishGate({
-        runtimeActualTier: "L3_OWNER",
-        serviceRequiredTier: "L0",
-        visibility: "public_directory",
-        acceptMode: "auto_all",
+        runtimeActualTier: "L0",
+        serviceRequiredTier: "L2",
+        visibility: "federated",
+        acceptMode: "auto_trusted_and_federated",
       }),
-    /L3_OWNER/,
+    /上限/,
   );
+  assert.throws(
+    () =>
+      assertIsolationPublishGate({
+        runtimeActualTier: "L0",
+        serviceRequiredTier: "L3_OWNER",
+        visibility: "private_trust_only",
+        acceptMode: "auto_trusted",
+      }),
+    /上限/,
+  );
+});
+
+test("Local Web Console configurable APIs: custom service create, update, isolation gate, and self-evident UI", async () => {
+  const tmpApidHome = mkdtempSync(join(tmpdir(), "apid-web-config-"));
+  const paths = ensureApidDirs(tmpApidHome);
+  const keys = loadOrCreateKeyMaterial(paths);
+  const db = new ApidDatabase(paths.dbPath);
+  const now = new Date().toISOString();
+  db.upsertIdentity({
+    aid: keys.aid,
+    publicKeyPem: keys.publicKeyPem,
+    fingerprint: keys.fingerprint,
+    displayName: "测试工作站",
+    headline: "个人助手节点",
+    bio: "",
+    domains: ["writing"],
+    languages: ["zh-CN"],
+    status: "ready",
+    keySource: keys.keySource,
+    createdAt: now,
+    updatedAt: now,
+  });
+  db.upsertRuntimeBinding({
+    bindingId: "pi-isolated",
+    aid: keys.aid,
+    runtimeType: "pi",
+    maxIsolationTier: "L0",
+    profileDir: join(paths.runtimesDir, "pi"),
+    healthStatus: "healthy",
+    lastCheckedAt: now,
+  });
+  db.close();
+
+  const daemon = await startGatewayDaemon({
+    apidHome: tmpApidHome,
+    simulatedRuntimes: true,
+    centerControl: {
+      getStatus: () => ({ connected: true, hubId: "hub-local-1", hubName: "mac-local" }),
+      getHubNameMap: () => ({
+        "hub-local-1": "mac-local",
+        "hub-remote-win": "windows-pi-hub",
+      }),
+    },
+  });
+  const web = await startLocalWebServer({ apidHome: tmpApidHome, port: 0 });
+  const baseUrl = `http://${web.host}:${web.port}`;
+  const headers = { "X-Apid-Token": web.token, "Content-Type": "application/json" };
+
+  try {
+    // 1. HTML 页面可渲染且包含自明性中文标签
+    const htmlRes = await fetch(`${baseUrl}/?token=${encodeURIComponent(web.token)}`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes("我的 Hub 管理台"));
+    assert.ok(html.includes("安全文字模式"));
+    assert.ok(html.includes("整机全权模式"));
+    assert.ok(html.includes("接收一段文字"));
+
+    // 2. overview 包含 6 类本机助手探测结果与内置 templates
+    const ovRes = await fetch(`${baseUrl}/api/overview`, { headers });
+    assert.equal(ovRes.status, 200);
+    const ov = (await ovRes.json()) as {
+      detectedAgents: Array<{ runtimeType: string }>;
+      templates: unknown[];
+      tasks: Array<{ sourceType?: string; sourceLabel?: string }>;
+    };
+    assert.equal(ov.detectedAgents.length, 6);
+    assert.deepEqual(
+      ov.detectedAgents.map((a) => a.runtimeType),
+      ["pi", "dsh", "hermes", "codex", "antigravity", "workbuddy"],
+    );
+    assert.ok(ov.templates.length >= 4);
+
+    // 3. 简易模式新建自定义服务（自动自测 + 发布）
+    const createRes = await fetch(`${baseUrl}/api/service/create`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "PRD 文档评审助手",
+        summary: "检查产品需求文档中的逻辑缺漏和边界条件。",
+        runtimeBinding: "pi-isolated",
+        requiredIsolationTier: "L0",
+        visibility: "federated",
+        acceptMode: "auto_trusted_and_federated",
+        inputPreset: "text",
+        dailyTaskCap: 80,
+        dailyModelBudgetMinor: 400,
+        autoTestAndPublish: true,
+      }),
+    });
+    assert.equal(createRes.status, 200);
+    const created = (await createRes.json()) as {
+      ok: boolean;
+      service: { serviceId: string; lifecycleState: string; activeVersion: number; acceptingTasks: boolean };
+    };
+    assert.equal(created.ok, true);
+    assert.equal(created.service.lifecycleState, "published");
+    assert.equal(created.service.acceptingTasks, true);
+    assert.equal(created.service.activeVersion, 1);
+
+    // 3.5. 权限解耦：将 Pi 权限上限提升到 L2 后，Pi 可以直接创建并运行 L2 独立沙箱服务
+    const upgradePiRes = await fetch(`${baseUrl}/api/agent/enable`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ target: "pi", maxIsolationTier: "L2" }),
+    });
+    assert.equal(upgradePiRes.status, 200);
+    const createPiSandboxRes = await fetch(`${baseUrl}/api/service/create`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "Pi 沙箱代码验收",
+        summary: "使用 Pi 在系统隔离沙箱内运行代码和验证脚本。",
+        runtimeBinding: "pi-isolated",
+        requiredIsolationTier: "L2",
+        visibility: "federated",
+        acceptMode: "auto_trusted_and_federated",
+        inputPreset: "task",
+        autoTestAndPublish: true,
+      }),
+    });
+    assert.equal(createPiSandboxRes.status, 200);
+
+    // 4. 编辑服务配置（名称与每日限额变更自动递增版本并重签）
+    const updRes = await fetch(`${baseUrl}/api/service/update`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        serviceId: created.service.serviceId,
+        name: "PRD 深度评审助手",
+        dailyTaskCap: 150,
+      }),
+    });
+    assert.equal(updRes.status, 200);
+    const updated = (await updRes.json()) as {
+      service: { activeVersion: number; manifest: { name: string }; localPolicy: { dailyTaskCap: number } };
+    };
+    assert.equal(updated.service.manifest.name, "PRD 深度评审助手");
+    assert.equal(updated.service.activeVersion, 2);
+    assert.equal(updated.service.localPolicy.dailyTaskCap, 150);
+
+    // 5. 越界修改权限等级（L2 助手强改 L3_OWNER 公开）必须被门禁拦截
+    const badRes = await fetch(`${baseUrl}/api/service/update`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        serviceId: created.service.serviceId,
+        requiredIsolationTier: "L3_OWNER",
+        visibility: "public_directory",
+      }),
+    });
+    assert.equal(badRes.status, 403);
+
+    // 6. 执行真实调用并校验执行记录包含清晰的「调用来源」字段（本机同 Hub + 联邦中心本机/外部 Hub）
+    await daemon.gateway.invokeService({
+      serviceId: created.service.serviceId,
+      callerAid: keys.aid,
+      idempotencyKey: "idem-local-src-1",
+      traceHeader: { traceId: "trace-local-src-1", hopCount: 0, maxHops: 2, callerChain: [] },
+      input: { text: "测试本机同 Hub 调用来源显示" },
+    });
+    await daemon.gateway.invokeService({
+      serviceId: created.service.serviceId,
+      callerAid: "hub:hub-local-1",
+      idempotencyKey: "idem-center-self-1",
+      traceHeader: { traceId: "trace-center-self-1", hopCount: 0, maxHops: 2, callerChain: [] },
+      input: { text: "测试联邦中心本机 Hub 调用来源显示" },
+    });
+    await daemon.gateway.invokeService({
+      serviceId: created.service.serviceId,
+      callerAid: "hub:hub-remote-win",
+      idempotencyKey: "idem-remote-src-1",
+      traceHeader: { traceId: "trace-remote-src-1", hopCount: 0, maxHops: 2, callerChain: [] },
+      input: { text: "测试联邦中心外部 Hub 调用来源显示" },
+    });
+
+    const ov2Res = await fetch(`${baseUrl}/api/overview`, { headers });
+    assert.equal(ov2Res.status, 200);
+    const ov2 = (await ov2Res.json()) as {
+      tasks: Array<{ peerAid?: string; sourceType?: string; sourceLabel?: string }>;
+    };
+    const localTask = ov2.tasks.find((t) => t.peerAid === keys.aid);
+    const centerSelfTask = ov2.tasks.find((t) => t.peerAid === "hub:hub-local-1");
+    const remoteTask = ov2.tasks.find((t) => t.peerAid === "hub:hub-remote-win");
+    assert.equal(localTask?.sourceType, "local_same_hub");
+    assert.ok(localTask?.sourceLabel?.includes("本机同 Hub"));
+    assert.equal(centerSelfTask?.sourceType, "center_same_hub");
+    assert.ok(centerSelfTask?.sourceLabel?.includes("mac-local"));
+    assert.equal(remoteTask?.sourceType, "center_remote_hub");
+    assert.ok(remoteTask?.sourceLabel?.includes("windows-pi-hub"));
+  } finally {
+    await web.close();
+    await daemon.close();
+    rmSync(tmpApidHome, { recursive: true, force: true });
+  }
 });

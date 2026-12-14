@@ -15,7 +15,9 @@ import {
   buildStructuredTaskPrompt,
   extractLastJsonObject,
   resolveSpawnTarget,
+  supportsOsSandbox,
   whichExec,
+  wrapWithMacOsSeatbelt,
   type ProvisionResult,
   type RuntimeAdapter,
   type RuntimeDetectResult,
@@ -69,15 +71,17 @@ export class DshRuntimeAdapter implements RuntimeAdapter {
       version = "0.2.x (detected)";
     }
 
+    const supportedTiers: IsolationTier[] = supportsOsSandbox()
+      ? ["L0", "L1", "L2", "L3_OWNER"]
+      : ["L0", "L1", "L3_OWNER"];
     return {
       runtimeType: "dsh",
       installed: true,
       executablePath: exe,
       version,
-      supportedTiers: ["L0", "L1"],
+      supportedTiers,
       notes: [
-        "支持 L0 纯文本无工具模式与 L1 应用层 read-only 目录隔离（dsh-a2a-server）。",
-        "已内置 ANet 会话 ID 到 UUIDv4 contextId 的确定性映射。",
+        "权限与助手已解耦：可按需授予 L0（纯文本）、L1（只读目录）、L2（macOS Seatbelt 沙箱）或 L3_OWNER（整机全权）权限。",
       ],
     };
   }
@@ -263,10 +267,28 @@ export class DshRuntimeAdapter implements RuntimeAdapter {
     }
 
     const prompt = buildStructuredTaskPrompt(req);
-    const stdout = await this.runHeadless(det.executablePath, profileDir, prompt, req.timeoutSeconds);
-    const parsed = extractJsonObject(stdout);
+    const stdout = await this.runHeadless(
+      det.executablePath,
+      profileDir,
+      prompt,
+      req.requiredIsolationTier,
+      req.timeoutSeconds,
+      typeof req.input.cwd === "string" ? req.input.cwd : undefined,
+    );
+    const parsed = extractLastJsonObject(stdout);
+    if (!parsed && req.requiredIsolationTier === "L3_OWNER") {
+      const cleaned = stdout.replace(/\u001b\[[0-9;]*m/g, "").trim();
+      return {
+        output: {
+          status: "completed",
+          summary: cleaned.slice(0, 500) || "任务已完成。",
+          output: cleaned.slice(0, 28_000) || "(无输出)",
+        },
+        estimatedModelCostMinor: 6,
+      };
+    }
     return {
-      output: parsed,
+      output: parsed ?? extractJsonObject(stdout),
       estimatedModelCostMinor: 3,
     };
   }
@@ -275,17 +297,42 @@ export class DshRuntimeAdapter implements RuntimeAdapter {
     exe: string,
     profileDir: string,
     prompt: string,
+    tier: IsolationTier,
     timeoutSeconds: number,
+    requestedCwd?: string,
   ): Promise<string> {
     return new Promise((resolvePromise, reject) => {
       const workspaceDir = join(profileDir, "workspace");
       const target = resolveSpawnTarget(exe, ["headless", "-"]);
-      const child = spawn(target.command, target.args, {
-        cwd: existsSync(workspaceDir) ? workspaceDir : profileDir,
-        env: buildIsolatedChildEnv(profileDir, {
-          DSH_HOME: profileDir,
-        }),
-        shell: target.shell,
+      let spawnCmd = target.command;
+      let spawnArgs = target.args;
+      let useShell = target.shell;
+
+      if (tier === "L2") {
+        const sb = wrapWithMacOsSeatbelt(spawnCmd, spawnArgs, { profileDir });
+        spawnCmd = sb.command;
+        spawnArgs = sb.args;
+        if (sb.sandboxed) useShell = false;
+      }
+
+      const isOwnerFull = tier === "L3_OWNER";
+      const workingDir =
+        isOwnerFull && requestedCwd && existsSync(requestedCwd)
+          ? requestedCwd
+          : isOwnerFull
+            ? homedir()
+            : existsSync(workspaceDir)
+              ? workspaceDir
+              : profileDir;
+
+      const child = spawn(spawnCmd, spawnArgs, {
+        cwd: workingDir,
+        env: isOwnerFull
+          ? { ...process.env }
+          : buildIsolatedChildEnv(profileDir, {
+              DSH_HOME: profileDir,
+            }),
+        shell: useShell,
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
       });

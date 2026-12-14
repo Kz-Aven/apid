@@ -136,8 +136,10 @@ async function runV02Evals(): Promise<void> {
       const htmlRes = await fetch(`${baseUrl}/?token=${encodeURIComponent(web.token)}`);
       assert.equal(htmlRes.status, 200);
       const htmlText = await htmlRes.text();
-      assert.equal(htmlText.includes("1. 身份与名片"), true);
-      assert.equal(htmlText.includes("3. 任务审批与审计"), true);
+      assert.equal(htmlText.includes("总览与联网"), true);
+      assert.equal(htmlText.includes("本机助手"), true);
+      assert.equal(htmlText.includes("对外服务"), true);
+      assert.equal(htmlText.includes("来单与记录"), true);
       const cardRes = await fetch(`${baseUrl}/public-card?token=${encodeURIComponent(web.token)}`);
       assert.equal(cardRes.status, 200);
       checks.push({
