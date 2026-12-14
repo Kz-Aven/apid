@@ -109,6 +109,7 @@ An isolated working directory alone is not a security sandbox. APID binds every 
 | **L0** | Text-only, zero local tools | **Pi** (`--no-tools --no-extensions` + `tool_call` blocker) | Auto-accept for trusted, federated, and public directories (rate & budget limited) |
 | **L1** | App-level read-only directory | **DeepSeek Harness** (`read-only` workspace + call cap) | Auto-accept for trusted peers; `manual_only` for federated; **blocked** on public directory |
 | **L2** | OS kernel sandbox / container | **Hermes** (macOS `/usr/bin/sandbox-exec` Seatbelt: blocks `$HOME` data reads, restricts writes to workspace/tmp, blocks non-localhost egress) | Auto-accept for trusted, federated, and audited public services |
+| **L3_OWNER** | Unrestricted full host access (owner private worker) | **Pi Owner Worker** (`apid runtime add pi-owner`, uses host `~/.pi/agent` with full read/write/shell/MCP tools) | **Strictly `private_trust_only`** (same-owner Hubs & explicit `trustedPeers` only; **hard-blocked** on public directory and external federated hubs) |
 
 ---
 

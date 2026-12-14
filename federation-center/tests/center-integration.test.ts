@@ -452,3 +452,172 @@ test("M3 Security Hardening: WSS ticket replay, cross-hub forbidden, oversize fr
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("L3_OWNER Private Same-Owner Routing: same owner succeeds, public directory hides it, other owner gets 403/404", async () => {
+  const root = mkdtempSync(join(tmpdir(), "apid-center-l3-"));
+  const store = new SqliteFederationStore(join(root, "center.db"));
+  const center = await startFederationCenterServer(store, {
+    host: "127.0.0.1",
+    port: 0,
+    domain: "127.0.0.1",
+    baseUrl: "http://127.0.0.1",
+    federationId: randomUUID(),
+    federationName: "L3 Owner Private Test",
+    secureCookies: false,
+  });
+  const baseUrl = `http://127.0.0.1:${center.port}`;
+  await store.upsertAdmin("admin@example.com", hashAdminPassword("StrongPass123!"));
+
+  const loginRes = await fetch(`${baseUrl}/v1/admin/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "admin@example.com", password: "StrongPass123!" }),
+  });
+  const cookie = (loginRes.headers.get("set-cookie") ?? "").split(";")[0];
+  const csrf = ((await loginRes.json()) as { admin: { csrf_token: string } }).admin.csrf_token;
+
+  const issueEnrollment = async (ownerId: string, note: string) => {
+    const r = await fetch(`${baseUrl}/v1/admin/enrollments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookie, "X-CSRF-Token": csrf },
+      body: JSON.stringify({ owner_id: ownerId, note }),
+    });
+    return ((await r.json()) as { enrollment_token: string }).enrollment_token;
+  };
+
+  // Home PC (alice) 发布 L3_OWNER owner-pi-worker
+  const homeDir = join(root, "hub-home");
+  const homePaths = ensureApidDirs(homeDir);
+  const homeKeys = loadOrCreateKeyMaterial(homePaths);
+  const homeDb = new ApidDatabase(homePaths.dbPath);
+  const now = new Date().toISOString();
+  homeDb.upsertIdentity({
+    aid: homeKeys.aid,
+    publicKeyPem: homeKeys.publicKeyPem,
+    fingerprint: homeKeys.fingerprint,
+    displayName: "Alice Home PC",
+    headline: "Home Worker",
+    bio: "",
+    domains: ["coding"],
+    languages: ["zh-CN"],
+    status: "ready",
+    keySource: "local_ed25519",
+    createdAt: now,
+    updatedAt: now,
+  });
+  homeDb.upsertRuntimeBinding({
+    bindingId: "pi-owner-worker",
+    aid: homeKeys.aid,
+    runtimeType: "pi",
+    maxIsolationTier: "L3_OWNER",
+    profileDir: join(homePaths.runtimesDir, "pi-owner"),
+    healthStatus: "healthy",
+    lastCheckedAt: now,
+  });
+  const ownerTpl = loadTemplate("owner-pi-worker");
+  homeDb.upsertService({
+    serviceId: ownerTpl.manifest.serviceId,
+    aid: homeKeys.aid,
+    lifecycleState: "tested",
+    acceptingTasks: false,
+    activeVersion: 1,
+    manifest: { ...ownerTpl.manifest, providerAid: homeKeys.aid },
+    localPolicy: ownerTpl.localPolicy,
+    createdAt: now,
+    updatedAt: now,
+  });
+  homeDb.close();
+
+  const homeSim = new SimulatedRuntimeExecutor("pi", "L3_OWNER");
+  const homeDaemon = await startGatewayDaemon({
+    apidHome: homeDir,
+    customExecutors: { "pi-owner-worker": homeSim },
+  });
+  homeDaemon.gateway.publishService("owner-pi-worker");
+
+  const laptopDir = join(root, "hub-laptop");
+  const strangerDir = join(root, "hub-stranger");
+  const laptopNode = await setupLocalHubNode(laptopDir, "Alice Laptop", false);
+  const strangerNode = await setupLocalHubNode(strangerDir, "Bob Laptop", false);
+
+  const clientHome = new FederationCenterHubClient({ apidHome: homeDir });
+  const clientLaptop = new FederationCenterHubClient({ apidHome: laptopDir });
+  const clientStranger = new FederationCenterHubClient({ apidHome: strangerDir });
+
+  try {
+    await clientHome.register({
+      centerUrl: baseUrl,
+      enrollmentToken: await issueEnrollment("alice@example.com", "alice-home"),
+      hubName: "alice-home",
+    });
+    await clientLaptop.register({
+      centerUrl: baseUrl,
+      enrollmentToken: await issueEnrollment("alice@example.com", "alice-laptop"),
+      hubName: "alice-laptop",
+    });
+    await clientStranger.register({
+      centerUrl: baseUrl,
+      enrollmentToken: await issueEnrollment("bob@example.com", "bob-stranger"),
+      hubName: "bob-stranger",
+    });
+
+    await clientHome.syncLocalCatalog();
+    await clientHome.connect({ autoReconnect: false });
+
+    // 1) 公开目录必须完全不可见（零泄露）
+    const pubDisc = await clientLaptop.discoverPublicAgents();
+    assert.equal(pubDisc.items.length, 0);
+
+    // 2) 同机主 Alice Laptop 可在私有目录发现、查看详情并成功调用 Home PC 的 L3_OWNER 服务
+    const alicePriv = await clientLaptop.discoverOwnerPrivateAgents();
+    assert.equal(alicePriv.items.length, 1);
+    const l3SvcId = alicePriv.items[0].services[0].service_id;
+    assert.equal(alicePriv.items[0].services[0].required_isolation_tier, "L3_OWNER");
+
+    const inspected = await clientLaptop.getPublicService(l3SvcId);
+    assert.equal(inspected.service_slug, "owner-pi-worker");
+
+    const submitted = await clientLaptop.submitTask({
+      serviceId: l3SvcId,
+      input: { prompt: "检查仓库状态并汇报" },
+      idempotencyKey: "alice_l3_1",
+    });
+    const finalTask = await clientLaptop.waitForTaskResult(submitted.task.task_id, 15_000);
+    assert.equal(finalTask.status, "succeeded");
+    assert.equal((finalTask.result as { status?: string })?.status, "completed");
+    assert.ok(finalTask.receipt && typeof finalTask.receipt.signature === "string");
+
+    // 3) 陌生机主 Bob 无法发现、无法 inspect（404）、无法调用（403）
+    const bobPriv = await clientStranger.discoverOwnerPrivateAgents();
+    assert.equal(bobPriv.items.length, 0);
+
+    const bobToken = await clientStranger.ensureApiToken();
+    const bobInspectRes = await fetch(`${baseUrl}/v1/services/${l3SvcId}`, {
+      headers: { Authorization: `Bearer ${bobToken}` },
+    });
+    assert.equal(bobInspectRes.status, 404);
+
+    const bobInvokeRes = await fetch(`${baseUrl}/v1/tasks`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${bobToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        service_id: l3SvcId,
+        idempotency_key: "bob_attack_1",
+        input: { prompt: "steal files" },
+      }),
+    });
+    assert.equal(bobInvokeRes.status, 403);
+  } finally {
+    clientHome.disconnect();
+    clientLaptop.disconnect();
+    clientStranger.disconnect();
+    await homeDaemon.close();
+    await laptopNode.daemon.close();
+    await strangerNode.daemon.close();
+    await center.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { installMcpForTargets } from "../src/mcp-installer.ts";
 import {
   ApidDatabase,
+  assertIsolationPublishGate,
   computeGatewayEndpoint,
   digestObject,
   ensureApidDirs,
@@ -480,4 +481,50 @@ test("Windows cross-platform helpers: named pipe endpoint, ready marker, .cmd sh
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("L3_OWNER publish gate blocks public_directory and federated and allows private_trust_only", () => {
+  // 允许：L3_OWNER + private_trust_only + auto_trusted
+  assert.doesNotThrow(() =>
+    assertIsolationPublishGate({
+      runtimeActualTier: "L3_OWNER",
+      serviceRequiredTier: "L3_OWNER",
+      visibility: "private_trust_only",
+      acceptMode: "auto_trusted",
+    }),
+  );
+
+  // 禁止：L3_OWNER 面向 public_directory 或 federated
+  assert.throws(
+    () =>
+      assertIsolationPublishGate({
+        runtimeActualTier: "L3_OWNER",
+        serviceRequiredTier: "L3_OWNER",
+        visibility: "public_directory",
+        acceptMode: "auto_trusted",
+      }),
+    /private_trust_only/,
+  );
+  assert.throws(
+    () =>
+      assertIsolationPublishGate({
+        runtimeActualTier: "L3_OWNER",
+        serviceRequiredTier: "L3_OWNER",
+        visibility: "federated",
+        acceptMode: "manual_only",
+      }),
+    /private_trust_only/,
+  );
+
+  // 禁止：L3_OWNER 运行时误绑到 L0 公开服务
+  assert.throws(
+    () =>
+      assertIsolationPublishGate({
+        runtimeActualTier: "L3_OWNER",
+        serviceRequiredTier: "L0",
+        visibility: "public_directory",
+        acceptMode: "auto_all",
+      }),
+    /L3_OWNER/,
+  );
 });

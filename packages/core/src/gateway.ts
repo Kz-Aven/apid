@@ -336,7 +336,12 @@ export class ApidGateway {
       );
     }
     if (policy.trustedPeers && policy.trustedPeers.length > 0 && callerScope === "trusted") {
-      if (!policy.trustedPeers.includes(req.callerAid) && req.callerAid !== identity.aid) {
+      const allowSameOwner = policy.trustedPeers.includes("same_owner");
+      if (
+        !allowSameOwner &&
+        !policy.trustedPeers.includes(req.callerAid) &&
+        req.callerAid !== identity.aid
+      ) {
         throw new ApidError(
           ERROR_CODES.ERR_UNAUTHORIZED_PEER,
           `调用方 ${req.callerAid} 不在服务白名单内。`,

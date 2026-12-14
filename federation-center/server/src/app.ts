@@ -241,8 +241,18 @@ export async function startFederationCenterServer(
       const serviceDetailMatch = pathname.match(/^\/v1\/services\/([^/]+)$/);
       if (serviceDetailMatch && method === "GET") {
         const svc = await store.getServiceById(decodeURIComponent(serviceDetailMatch[1]));
-        if (!svc || !svc.enabled || svc.agent_visibility !== "public") {
-          throw new CenterHttpError(404, "ERR_SERVICE_NOT_FOUND", "公开服务不存在或已停用。");
+        if (!svc || !svc.enabled) {
+          throw new CenterHttpError(404, "ERR_SERVICE_NOT_FOUND", "服务不存在或已停用。");
+        }
+        if (svc.agent_visibility !== "public") {
+          const bearer = extractBearer(req);
+          const callerHub = bearer ? await store.verifyApiToken(hashSecretToken(bearer)) : null;
+          const allowed =
+            callerHub &&
+            (callerHub.hub_id === svc.hub_id || callerHub.owner_id === svc.hub_owner_id);
+          if (!allowed) {
+            throw new CenterHttpError(404, "ERR_SERVICE_NOT_FOUND", "公开服务不存在或已停用。");
+          }
         }
         sendJson(res, 200, svc);
         return;
@@ -518,6 +528,20 @@ export async function startFederationCenterServer(
       }
 
       // --- Hub Authenticated Catalog & Tasks ---
+      if (pathname === "/v1/hubs/me/private-agents" && method === "GET") {
+        const hub = await requireHubApiAuth(req);
+        const q = parsedUrl.searchParams.get("q") ?? undefined;
+        const tag = parsedUrl.searchParams.get("tag") ?? undefined;
+        const result = await store.searchOwnerPrivateAgents({
+          ownerId: hub.owner_id,
+          query: q,
+          tag,
+          onlineHubIds: hubs.getOnlineHubIds(),
+        });
+        sendJson(res, 200, { owner_id: hub.owner_id, ...result });
+        return;
+      }
+
       if (pathname === "/v1/hubs/me/catalog" && method === "PUT") {
         const hub = await requireHubApiAuth(req);
         const body = await readJsonBody(req);
@@ -551,8 +575,10 @@ export async function startFederationCenterServer(
         if (!svc || !svc.enabled) {
           throw new CenterHttpError(404, "ERR_SERVICE_NOT_FOUND", "目标服务不存在或未启用。");
         }
-        if (svc.agent_visibility === "private" && svc.hub_id !== sourceHub.hub_id) {
-          throw new CenterHttpError(403, "ERR_FORBIDDEN", "无权调用私有 Agent 服务。");
+        const sameOwner =
+          svc.hub_id === sourceHub.hub_id || svc.hub_owner_id === sourceHub.owner_id;
+        if (svc.agent_visibility === "private" && !sameOwner) {
+          throw new CenterHttpError(403, "ERR_FORBIDDEN", "无权调用其他所属者的私有 Agent 服务。");
         }
 
         // 输入 Schema 校验（复用 packages/schemas/validator.ts）
@@ -590,6 +616,7 @@ export async function startFederationCenterServer(
           input: input as Record<string, unknown>,
           deadlineAt,
           idempotencyKey,
+          sameOwner,
         });
 
         if (!created.replayed) {

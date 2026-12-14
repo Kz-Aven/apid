@@ -11,6 +11,7 @@ const TIER_RANK: Record<IsolationTier, number> = {
   L0: 0,
   L1: 1,
   L2: 2,
+  L3_OWNER: 3,
 };
 
 /**
@@ -30,6 +31,35 @@ export function assertIsolationPublishGate(params: {
   acceptMode: AcceptMode;
 }): void {
   const { runtimeActualTier, serviceRequiredTier, visibility, acceptMode } = params;
+
+  // L3_OWNER（机主整机全权模式）：强绑定，严禁对外联邦或公开目录开放
+  if (serviceRequiredTier === "L3_OWNER" || runtimeActualTier === "L3_OWNER") {
+    if (serviceRequiredTier !== "L3_OWNER" || runtimeActualTier !== "L3_OWNER") {
+      throw new ApidError(
+        ERROR_CODES.ERR_ISOLATION_TIER_INSUFFICIENT,
+        `L3_OWNER 整机全权运行时仅可绑定显式声明 L3_OWNER 的私有工作服务（runtime=${runtimeActualTier}, service=${serviceRequiredTier}）。`,
+        403,
+        { runtimeActualTier, serviceRequiredTier, visibility, acceptMode },
+      );
+    }
+    if (visibility !== "private_trust_only") {
+      throw new ApidError(
+        ERROR_CODES.ERR_ISOLATION_TIER_INSUFFICIENT,
+        "L3_OWNER（整机全权）服务仅允许 visibility=private_trust_only，严禁发布到 federated 或 public_directory。",
+        403,
+        { runtimeActualTier, serviceRequiredTier, visibility, acceptMode },
+      );
+    }
+    if (acceptMode !== "auto_trusted" && acceptMode !== "manual_only") {
+      throw new ApidError(
+        ERROR_CODES.ERR_ISOLATION_TIER_INSUFFICIENT,
+        "L3_OWNER（整机全权）服务仅允许 auto_trusted（同机主/白名单）或 manual_only 接单模式。",
+        403,
+        { runtimeActualTier, serviceRequiredTier, visibility, acceptMode },
+      );
+    }
+    return;
+  }
 
   // 若服务要求 L2（例如要跑代码测试），但 Runtime 只能提供 L0/L1，阻断
   if (serviceRequiredTier === "L2" && runtimeActualTier !== "L2") {

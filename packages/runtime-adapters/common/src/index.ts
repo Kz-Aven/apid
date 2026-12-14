@@ -342,6 +342,20 @@ export class SimulatedRuntimeExecutor implements RuntimeExecutor {
       };
     }
 
+    // 针对 owner-pi-worker 模板提供确定性离线自测响应
+    if (typeof req.input.prompt === "string") {
+      return {
+        output: {
+          status: "completed",
+          summary: "[simulated] 机主全权工作节点自测通过。",
+          output: `Simulated owner worker received prompt (${req.input.prompt.length} chars).`,
+          cwd: typeof req.input.cwd === "string" ? req.input.cwd : process.cwd(),
+        },
+        estimatedModelCostMinor: 1,
+        simulated: true,
+      };
+    }
+
     return {
       output: {
         summary: "[simulated] 任务已完成（隔离模式无宿主机访问权限）。",

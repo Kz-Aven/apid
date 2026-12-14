@@ -37,9 +37,11 @@ export default function apidInboundGuard(pi) {
 export class PiRuntimeAdapter implements RuntimeAdapter {
   readonly runtimeType = "pi" as const;
   private readonly profileDir?: string;
+  private readonly mode: "isolated" | "owner_full";
 
-  constructor(profileDir?: string) {
+  constructor(profileDir?: string, mode: "isolated" | "owner_full" = "isolated") {
     this.profileDir = profileDir;
+    this.mode = mode;
   }
 
   detect(): RuntimeDetectResult {
@@ -95,7 +97,38 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
   }
 
   declaredIsolationTier(): IsolationTier {
-    return "L0";
+    return this.mode === "owner_full" ? "L3_OWNER" : "L0";
+  }
+
+  provisionOwnerWorkerProfile(paths: ApidPaths, aid: string): ProvisionResult {
+    const profileDir = join(paths.runtimesDir, "pi-owner");
+    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    const metaPath = join(profileDir, "adapter-meta.json");
+    writeFileSync(
+      metaPath,
+      JSON.stringify(
+        {
+          runtimeType: "pi",
+          mode: "owner_full",
+          aid,
+          maxIsolationTier: "L3_OWNER",
+          personalAgentDir: join(homedir(), ".pi", "agent"),
+          note: "机主专属全权工作节点（使用本机日常 ~/.pi/agent 及完整工具权限，仅允许同机主/白名单私有调用）。",
+          createdAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      ) + "\n",
+      { mode: 0o600 },
+    );
+    return {
+      bindingId: "pi-owner-worker",
+      runtimeType: "pi",
+      profileDir,
+      maxIsolationTier: "L3_OWNER",
+      createdFiles: [metaPath],
+      untouchedPersonalDir: join(homedir(), ".pi"),
+    };
   }
 
   provisionIsolatedProfile(paths: ApidPaths, aid: string): ProvisionResult {
@@ -224,6 +257,16 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
 
   health(profileDir: string): RuntimeHealthStatus {
     const det = this.detect();
+    if (this.mode === "owner_full") {
+      const ok = det.installed && existsSync(join(profileDir, "adapter-meta.json"));
+      return {
+        healthy: ok,
+        detail: ok
+          ? `Pi (${det.version}) L3_OWNER 机主全权工作节点已就绪`
+          : "Pi 未安装或尚未执行 apid runtime add pi-owner",
+        checkedAt: new Date().toISOString(),
+      };
+    }
     const ok = det.installed && existsSync(join(profileDir, "extensions", "apid-inbound-guard.ts"));
     return {
       healthy: ok,
@@ -239,6 +282,15 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     if (!det.installed || !det.executablePath) {
       throw new ApidError(ERROR_CODES.ERR_RUNTIME_UNAVAILABLE, "本机未安装 Pi CLI。", 503);
     }
+
+    if (this.mode === "owner_full") {
+      const result = await this.runOwnerFullPrint(det.executablePath, req);
+      return {
+        output: result,
+        estimatedModelCostMinor: 10,
+      };
+    }
+
     const profileDir = this.profileDir ?? "";
     const guardPath = join(profileDir, "extensions", "apid-inbound-guard.ts");
     if (!profileDir || !existsSync(guardPath)) {
@@ -258,6 +310,83 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
       output: parsed,
       estimatedModelCostMinor: 3,
     };
+  }
+
+  private runOwnerFullPrint(
+    exe: string,
+    req: RuntimeExecuteRequest,
+  ): Promise<Record<string, unknown>> {
+    return new Promise((resolvePromise, reject) => {
+      const rawCwd = typeof req.input.cwd === "string" ? req.input.cwd.trim() : "";
+      const workingDir = rawCwd && existsSync(rawCwd) ? rawCwd : homedir();
+      const userPrompt = String(req.input.prompt ?? "").trim();
+      const fullPrompt = [
+        `你正在作为机主本人的全权远程工作节点（L3_OWNER，taskId=${req.taskId}）在当前机器上执行任务。`,
+        `当前工作目录：${workingDir}`,
+        "请直接完成机主的全部操作要求（可正常使用本机读写文件、命令行、脚本、Git 与已配置的 MCP/技能），不要停下来向用户反复确认。",
+        `任务完成后，请尽量在回复末尾输出一个符合以下结构的 JSON 对象：${JSON.stringify(req.outputSchema)}`,
+        `\n[机主任务指令]\n${userPrompt}`,
+      ].join("\n");
+
+      const target = resolveSpawnTarget(exe, ["--no-session", "-p", fullPrompt]);
+      const child = spawn(target.command, target.args, {
+        cwd: workingDir,
+        env: { ...process.env },
+        shell: target.shell,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      let out = "";
+      let err = "";
+      const timer = setTimeout(() => {
+        child.kill("SIGTERM");
+        reject(new ApidError(ERROR_CODES.ERR_EXECUTION_TIMEOUT, "Pi 全权任务执行超时。", 504));
+      }, req.timeoutSeconds * 1000);
+
+      child.stdout.on("data", (d) => {
+        out += String(d);
+      });
+      child.stderr.on("data", (d) => {
+        err += String(d);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (code !== 0) {
+          reject(
+            new ApidError(
+              ERROR_CODES.ERR_EXECUTION_FAILED,
+              `Pi 全权节点退出异常 (code=${code}): ${err.slice(0, 400)}`,
+              502,
+            ),
+          );
+          return;
+        }
+        const cleaned = out.replace(/\u001b\[[0-9;]*m/g, "").trim();
+        const parsed = extractLastJsonObject(cleaned);
+        if (
+          parsed &&
+          typeof parsed.status === "string" &&
+          typeof parsed.summary === "string" &&
+          typeof parsed.output === "string"
+        ) {
+          resolvePromise({
+            status: parsed.status,
+            summary: parsed.summary,
+            output: parsed.output,
+            cwd: typeof parsed.cwd === "string" ? parsed.cwd : workingDir,
+          });
+          return;
+        }
+        // 全权工程任务常输出详尽 Markdown 报告；兜底结构化包装确保稳定交付
+        resolvePromise({
+          status: "completed",
+          summary: cleaned.slice(0, 500) || "任务已完成。",
+          output: cleaned.slice(0, 28_000) || "(无标准输出)",
+          cwd: workingDir,
+        });
+      });
+    });
   }
 
   private runIsolatedPrint(

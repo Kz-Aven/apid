@@ -202,7 +202,7 @@ const TOOLS = [
         },
         deadline_seconds: {
           type: "integer",
-          description: "联邦中心任务执行截止时间（秒），默认 120，范围 10-300",
+          description: "联邦中心任务执行截止时间（秒），默认 120，范围 10-600（L3_OWNER 远程干活建议 300-600）",
         },
         timeout_seconds: {
           type: "integer",
@@ -318,38 +318,53 @@ export async function handleMcpToolCall(
         args.scope === "remote" || args.scope === "local" ? args.scope : "all";
 
       let centerServices: Array<Record<string, unknown>> = [];
+      let ownerPrivateServices: Array<Record<string, unknown>> = [];
       let centerError: string | undefined;
       if (centerBinding && scope !== "local") {
         try {
           const client = new FederationCenterHubClient({ apidHome: paths.root });
-          const remote = await client.discoverPublicAgents({
+          const queryObj = {
             q: query || undefined,
             tag: tags[0] || undefined,
-          });
-          centerServices = remote.items
-            .flatMap((it) =>
-              it.services.map((s) => ({
-                source: "federation_center",
-                centerServiceId: s.service_id,
-                serviceSlug: s.service_slug,
-                invokeWithServiceId: s.service_id,
-                recommendedRoute: "center_uuid",
-                name: s.name,
-                summary: s.description,
-                tags: s.tags,
-                requiredIsolationTier: s.required_isolation_tier,
-                inputSchema: s.input_schema,
-                outputSchema: s.output_schema,
-                agentId: it.agent.agent_id,
-                agentDisplayName: it.agent.display_name,
-                providerAid: it.agent.external_aid,
-                hubId: s.hub_id,
-                hubName: it.hub_name,
-                hubOnline: it.hub_online,
-                isLocalHub: Boolean(centerBinding && s.hub_id === centerBinding.hubId),
-              })),
-            )
-            .filter((item) => (scope === "remote" ? !item.isLocalHub : true));
+          };
+          const [remote, ownerPrivate] = await Promise.all([
+            client.discoverPublicAgents(queryObj),
+            client.discoverOwnerPrivateAgents(queryObj).catch(() => ({ total: 0, items: [] })),
+          ]);
+
+          const mapRemoteItems = (
+            items: typeof remote.items,
+            ownerPrivateFlag: boolean,
+          ): Array<Record<string, unknown>> =>
+            items
+              .flatMap((it) =>
+                it.services.map((s) => ({
+                  source: ownerPrivateFlag ? "federation_center_owner_private" : "federation_center",
+                  ownerPrivate: ownerPrivateFlag,
+                  centerServiceId: s.service_id,
+                  serviceSlug: s.service_slug,
+                  invokeWithServiceId: s.service_id,
+                  recommendedRoute: "center_uuid",
+                  name: s.name,
+                  summary: s.description,
+                  tags: s.tags,
+                  requiredIsolationTier: s.required_isolation_tier,
+                  inputSchema: s.input_schema,
+                  outputSchema: s.output_schema,
+                  agentId: it.agent.agent_id,
+                  agentDisplayName: it.agent.display_name,
+                  providerAid: it.agent.external_aid,
+                  hubId: s.hub_id,
+                  hubName: it.hub_name,
+                  hubOnline: it.hub_online,
+                  isLocalHub: Boolean(centerBinding && s.hub_id === centerBinding.hubId),
+                })),
+              )
+              .filter((item) => (scope === "remote" ? !item.isLocalHub : true));
+
+          const publicMapped = mapRemoteItems(remote.items, false);
+          ownerPrivateServices = mapRemoteItems(ownerPrivate.items, true);
+          centerServices = [...ownerPrivateServices, ...publicMapped];
         } catch (err) {
           centerError = err instanceof Error ? err.message : String(err);
         }
@@ -402,6 +417,7 @@ export async function handleMcpToolCall(
           "调用本机同 Hub 其他 Agent 服务（含 private_trust_only，位于 services 数组）时请直接传入本地 slug（如 text-analyzer），以本机可信身份直连；调用跨 Hub 公网联邦服务（位于 federationCenterServices 数组）时传入 centerServiceId（UUID）；若只要外部其他机器的服务，请传 scope='remote'。",
         ...(centerError ? { centerError } : {}),
         count: localServicesAnnotated.length + centerServices.length,
+        ownerPrivateServices,
         federationCenterServices: centerServices,
         services: localServicesAnnotated,
       };
@@ -457,7 +473,7 @@ export async function handleMcpToolCall(
         validateAgainstSchema(input, detail.input_schema, 128 * 1024, "input");
 
         const rawDeadline = args.deadline_seconds ?? args.timeout_seconds ?? 120;
-        const deadlineSec = Math.min(300, Math.max(10, Number(rawDeadline) || 120));
+        const deadlineSec = Math.min(600, Math.max(10, Number(rawDeadline) || 120));
 
         const isAsync = args.async === true;
         const rawWait = isAsync ? 0 : (args.wait_seconds ?? 45);

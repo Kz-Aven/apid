@@ -102,11 +102,19 @@ export interface FederationStore {
     pageSize: number;
     onlineHubIds: ReadonlySet<string>;
   }): Promise<{ total: number; items: PublicAgentView[] }>;
+  searchOwnerPrivateAgents(params: {
+    ownerId: string;
+    query?: string;
+    tag?: string;
+    onlineHubIds: ReadonlySet<string>;
+  }): Promise<{ total: number; items: PublicAgentView[] }>;
   getPublicAgentById(
     agentId: string,
     onlineHubIds: ReadonlySet<string>,
   ): Promise<PublicAgentView | null>;
-  getServiceById(serviceId: string): Promise<(CenterServiceRecord & { agent_visibility: string }) | null>;
+  getServiceById(
+    serviceId: string,
+  ): Promise<(CenterServiceRecord & { agent_visibility: string; hub_owner_id: string }) | null>;
 
   // Tasks & durable messages (transactional)
   createTaskWithDispatchMessage(params: {
@@ -117,6 +125,7 @@ export interface FederationStore {
     input: Record<string, unknown>;
     deadlineAt: string;
     idempotencyKey: string;
+    sameOwner?: boolean;
   }): Promise<{ task: CenterTaskRecord; dispatchMessage: PendingMessageRecord; replayed: boolean }>;
   getTaskById(taskId: string): Promise<CenterTaskRecord | null>;
   listTasks(limit?: number): Promise<CenterTaskRecord[]>;

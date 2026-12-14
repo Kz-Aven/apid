@@ -38,6 +38,7 @@ export interface LocalTaskDispatcher {
     sourceHubId: string;
     idempotencyKey: string;
     input: Record<string, unknown>;
+    sameOwner?: boolean;
   }): Promise<{
     ok: boolean;
     rejected?: boolean;
@@ -100,6 +101,7 @@ export function createUnixSocketDispatcher(
     async dispatch(params) {
       const ownHubId = getOwnHubId?.();
       const isSameHub = Boolean(ownHubId && params.sourceHubId === ownHubId);
+      const isTrusted = isSameHub || Boolean(params.sameOwner);
       const resp = await requestGatewayOverUnixSocket<{
         task?: {
           state: string;
@@ -112,7 +114,7 @@ export function createUnixSocketDispatcher(
       }>(paths.gatewaySocketPath, "POST", "/v1/service/invoke", {
         serviceId: params.serviceSlug,
         callerAid: `hub:${params.sourceHubId}`,
-        callerScope: isSameHub ? "trusted" : "federated",
+        callerScope: isTrusted ? "trusted" : "federated",
         idempotencyKey: `center:${params.taskId}:${params.idempotencyKey}`,
         traceHeader: {
           traceId: params.taskId,
@@ -418,17 +420,49 @@ export class FederationCenterHubClient {
     return resp.data;
   }
 
+  async discoverOwnerPrivateAgents(params?: { q?: string; tag?: string }): Promise<{
+    owner_id?: string;
+    total: number;
+    items: Array<{
+      agent: { agent_id: string; display_name: string; description: string; external_aid: string };
+      hub_name: string;
+      hub_online: boolean;
+      services: CenterServiceRecord[];
+    }>;
+  }> {
+    const cfg = this.requireBinding();
+    const token = await this.ensureApiToken();
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set("q", params.q);
+    if (params?.tag) qs.set("tag", params.tag);
+    const resp = await centerHttpJson<{
+      owner_id?: string;
+      total: number;
+      items: Array<{
+        agent: { agent_id: string; display_name: string; description: string; external_aid: string };
+        hub_name: string;
+        hub_online: boolean;
+        services: CenterServiceRecord[];
+      }>;
+    }>(cfg.centerUrl, `/v1/hubs/me/private-agents?${qs.toString()}`, { token });
+    if (resp.status !== 200) {
+      throw new Error(`发现同机主私有服务失败 (HTTP ${resp.status})`);
+    }
+    return resp.data;
+  }
+
   async getPublicService(
     serviceId: string,
-  ): Promise<CenterServiceRecord & { agent_visibility?: string }> {
+  ): Promise<CenterServiceRecord & { agent_visibility?: string; hub_owner_id?: string }> {
     const cfg = this.requireBinding();
+    const token = await this.ensureApiToken().catch(() => undefined);
     const resp = await centerHttpJson<
-      (CenterServiceRecord & { agent_visibility?: string }) & {
+      (CenterServiceRecord & { agent_visibility?: string; hub_owner_id?: string }) & {
         error?: { code: string; message: string };
       }
-    >(cfg.centerUrl, `/v1/services/${encodeURIComponent(serviceId)}`);
+    >(cfg.centerUrl, `/v1/services/${encodeURIComponent(serviceId)}`, { token });
     if (resp.status !== 200 || !resp.data.service_id) {
-      throw new Error(resp.data.error?.message ?? `查询公网服务详情失败 (HTTP ${resp.status})`);
+      throw new Error(resp.data.error?.message ?? `查询服务详情失败 (HTTP ${resp.status})`);
     }
     return resp.data;
   }
@@ -590,6 +624,7 @@ export class FederationCenterHubClient {
           sourceHubId: String(env.payload?.source_hub_id ?? ""),
           idempotencyKey: String(env.payload?.idempotency_key ?? taskId),
           input: (env.payload?.input as Record<string, unknown>) ?? {},
+          sameOwner: env.payload?.same_owner === true,
         });
 
         if (outcome.ok) {
@@ -653,25 +688,32 @@ export class FederationCenterHubClient {
     try {
       const identity = db.getPrimaryIdentity();
       if (!identity) return [];
-      // 仅同步允许联邦/公开访问的服务，严禁将 private_trust_only 私有服务泄露到公网目录
-      const published = db
+      const activePublished = db
         .listServices()
-        .filter(
-          (s) =>
-            s.lifecycleState === "published" &&
-            s.acceptingTasks &&
-            (s.manifest.visibility === "federated" || s.manifest.visibility === "public_directory"),
-        );
-      if (published.length === 0) return [];
-      return [
-        {
+        .filter((s) => s.lifecycleState === "published" && s.acceptingTasks);
+
+      // 1. 公开/联邦目录：严格过滤 private_trust_only，防止 L1 私有服务泄露到公网目录
+      const publicServices = activePublished.filter(
+        (s) => s.manifest.visibility === "federated" || s.manifest.visibility === "public_directory",
+      );
+
+      // 2. 同机主私有全权工作目录：仅同步 L3_OWNER 服务，以 visibility='private' 挂载，公网完全不可见
+      const ownerPrivateServices = activePublished.filter(
+        (s) =>
+          s.manifest.visibility === "private_trust_only" &&
+          s.manifest.requiredIsolationTier === "L3_OWNER",
+      );
+
+      const agents: CatalogAgentInput[] = [];
+      if (publicServices.length > 0) {
+        agents.push({
           external_aid: identity.aid,
           display_name: identity.displayName,
           description: identity.headline || identity.bio,
           tags: identity.domains,
           languages: identity.languages,
           visibility: "public",
-          services: published.map((s) => ({
+          services: publicServices.map((s) => ({
             service_slug: s.serviceId,
             name: s.manifest.name,
             description: s.manifest.summary,
@@ -681,8 +723,31 @@ export class FederationCenterHubClient {
             required_isolation_tier: s.manifest.requiredIsolationTier,
             enabled: true,
           })),
-        },
-      ];
+        });
+      }
+
+      if (ownerPrivateServices.length > 0) {
+        agents.push({
+          external_aid: `${identity.aid}#owner-private`,
+          display_name: `${identity.displayName} (Owner Private Worker)`,
+          description: "仅同一所属者（same_owner）名下 Hub 可发现与调用的整机全权工作节点。",
+          tags: [...new Set([...identity.domains, "owner-worker", "full-access"])],
+          languages: identity.languages,
+          visibility: "private",
+          services: ownerPrivateServices.map((s) => ({
+            service_slug: s.serviceId,
+            name: s.manifest.name,
+            description: s.manifest.summary,
+            tags: s.manifest.tags,
+            input_schema: s.manifest.inputSchema,
+            output_schema: s.manifest.outputSchema,
+            required_isolation_tier: s.manifest.requiredIsolationTier,
+            enabled: true,
+          })),
+        });
+      }
+
+      return agents;
     } finally {
       db.close();
     }

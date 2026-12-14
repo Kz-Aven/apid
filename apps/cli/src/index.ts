@@ -75,11 +75,11 @@ function printHelp(): void {
   apid init [--name "My Agent"] [--headline "..."]      初始化 ~/.apid (0700)、SQLite 与唯一加密身份 (AID)
   apid status                                           查看本机 AID、Daemon、ANet、Tailscale 与 Runtime 状态
   apid runtime detect                                   检测本机已安装的 DSH / Pi / Hermes 版本
-  apid runtime add <dsh|pi|hermes>                      创建零侵入隔离目录并注册 Runtime 绑定
+  apid runtime add <dsh|pi|pi-owner|hermes>             创建隔离目录（或 pi-owner 机主全权绑定）并注册 Runtime
   apid runtime doctor                                   核查隔离目录、Unix Socket 权限与兼容状态
   apid profile edit --name ... [--headline ...] [--bio ...] [--domains a,b] [--languages zh-CN,en]
   apid profile export [--out <dir>]                     导出单文件公开名片 index.html 与签名 profile.json
-  apid service create --template <python-code-review|text-analyzer|sandbox-test-runner>
+  apid service create --template <python-code-review|text-analyzer|sandbox-test-runner|owner-pi-worker>
   apid service list                                     列出本机所有服务及状态
   apid service test <service_id>                        运行 3 项必填自测并写入 owner_tested 证据
   apid service publish <service_id>                     校验 Isolation Tier 门禁并签名发布服务
@@ -260,12 +260,32 @@ async function main(): Promise<void> {
       return;
     }
     if (sub === "add") {
-      if (!arg3) throw new Error("请指定 Runtime：apid runtime add <dsh|pi|hermes>");
+      if (!arg3) throw new Error("请指定 Runtime：apid runtime add <dsh|pi|pi-owner|hermes>");
       const paths = ensureApidDirs();
       const db = new ApidDatabase(paths.dbPath);
       try {
         const identity = db.getPrimaryIdentity();
         if (!identity) throw new Error("尚未初始化身份，请先运行 apid init");
+        if (arg3 === "pi-owner") {
+          const adapter = new PiRuntimeAdapter(undefined, "owner_full");
+          const detect = adapter.detect();
+          const prov = adapter.provisionOwnerWorkerProfile(paths, identity.aid);
+          const health = adapter.health(prov.profileDir);
+          db.upsertRuntimeBinding({
+            bindingId: prov.bindingId,
+            aid: identity.aid,
+            runtimeType: prov.runtimeType,
+            maxIsolationTier: prov.maxIsolationTier,
+            profileDir: prov.profileDir,
+            executablePath: detect.executablePath,
+            version: detect.version,
+            healthStatus: health.healthy ? "healthy" : "degraded",
+            lastCheckedAt: health.checkedAt,
+            metadata: { mode: "owner_full", untouchedPersonalDir: prov.untouchedPersonalDir },
+          });
+          console.log(JSON.stringify({ ok: true, detect, provision: prov, health }, null, 2));
+          return;
+        }
         const adapter = getAdapter(arg3);
         const detect = adapter.detect();
         const prov = adapter.provisionIsolatedProfile(paths, identity.aid);
@@ -296,7 +316,10 @@ async function main(): Promise<void> {
           if (b.runtimeType === "mock") {
             return { bindingId: b.bindingId, runtimeType: b.runtimeType, healthy: true, detail: "mock" };
           }
-          const adapter = getAdapter(b.runtimeType);
+          const adapter =
+            b.runtimeType === "pi" && b.maxIsolationTier === "L3_OWNER"
+              ? new PiRuntimeAdapter(b.profileDir, "owner_full")
+              : getAdapter(b.runtimeType);
           return { bindingId: b.bindingId, runtimeType: b.runtimeType, ...adapter.health(b.profileDir) };
         });
         console.log(
@@ -606,11 +629,21 @@ async function main(): Promise<void> {
       return;
     }
     if (sub === "discover") {
-      const res = await client.discoverPublicAgents({
+      const queryParams = {
         q: typeof flags.q === "string" ? flags.q : undefined,
         tag: typeof flags.tag === "string" ? flags.tag : undefined,
-      });
-      console.log(JSON.stringify(res, null, 2));
+      };
+      const res = await client.discoverPublicAgents(queryParams);
+      const ownerPrivate = await client.discoverOwnerPrivateAgents(queryParams).catch(() => null);
+      console.log(
+        JSON.stringify(
+          ownerPrivate && ownerPrivate.items.length > 0
+            ? { ...res, owner_private_agents: ownerPrivate.items }
+            : res,
+          null,
+          2,
+        ),
+      );
       return;
     }
     if (sub === "invoke") {

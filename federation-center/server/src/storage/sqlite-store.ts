@@ -773,6 +773,61 @@ export class SqliteFederationStore implements FederationStore {
     };
   }
 
+  async searchOwnerPrivateAgents(params: {
+    ownerId: string;
+    query?: string;
+    tag?: string;
+    onlineHubIds: ReadonlySet<string>;
+  }): Promise<{ total: number; items: PublicAgentView[] }> {
+    const rows = this.db
+      .prepare(`
+        SELECT a.*, h.name as hub_name
+        FROM agents a
+        JOIN hubs h ON h.hub_id = a.hub_id
+        WHERE a.visibility = 'private' AND h.owner_id = ? AND h.revoked_at IS NULL
+        ORDER BY a.updated_at DESC
+      `)
+      .all(params.ownerId) as Record<string, unknown>[];
+
+    const q = (params.query ?? "").trim().toLowerCase();
+    const tag = (params.tag ?? "").trim().toLowerCase();
+    const views: PublicAgentView[] = [];
+    for (const row of rows) {
+      const agent = this.mapAgent(row);
+      const svcRows = this.db
+        .prepare("SELECT * FROM services WHERE agent_id = ? AND enabled = 1 ORDER BY name ASC")
+        .all(agent.agent_id) as Record<string, unknown>[];
+      const services = svcRows.map((s) => this.mapService(s));
+      if (services.length === 0) continue;
+
+      if (q) {
+        const hay = [
+          agent.display_name,
+          agent.description,
+          ...agent.tags,
+          ...services.flatMap((s) => [s.name, s.description, s.service_slug, ...s.tags]),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      if (tag) {
+        const allTags = new Set([
+          ...agent.tags.map((t) => t.toLowerCase()),
+          ...services.flatMap((s) => s.tags.map((t) => t.toLowerCase())),
+        ]);
+        if (!allTags.has(tag)) continue;
+      }
+      views.push({
+        agent,
+        hub_name: String(row.hub_name),
+        hub_online: params.onlineHubIds.has(agent.hub_id),
+        services,
+      });
+    }
+    return { total: views.length, items: views };
+  }
+
   async getPublicAgentById(
     agentId: string,
     onlineHubIds: ReadonlySet<string>,
@@ -800,10 +855,10 @@ export class SqliteFederationStore implements FederationStore {
 
   async getServiceById(
     serviceId: string,
-  ): Promise<(CenterServiceRecord & { agent_visibility: string }) | null> {
+  ): Promise<(CenterServiceRecord & { agent_visibility: string; hub_owner_id: string }) | null> {
     const row = this.db
       .prepare(`
-        SELECT s.*, a.visibility as agent_visibility
+        SELECT s.*, a.visibility as agent_visibility, h.owner_id as hub_owner_id
         FROM services s
         JOIN agents a ON a.agent_id = s.agent_id
         JOIN hubs h ON h.hub_id = s.hub_id
@@ -814,6 +869,7 @@ export class SqliteFederationStore implements FederationStore {
     return {
       ...this.mapService(row),
       agent_visibility: String(row.agent_visibility),
+      hub_owner_id: String(row.hub_owner_id),
     };
   }
 
@@ -825,6 +881,7 @@ export class SqliteFederationStore implements FederationStore {
     input: Record<string, unknown>;
     deadlineAt: string;
     idempotencyKey: string;
+    sameOwner?: boolean;
   }): Promise<{ task: CenterTaskRecord; dispatchMessage: PendingMessageRecord; replayed: boolean }> {
     const now = new Date().toISOString();
     this.db.exec("BEGIN IMMEDIATE");
@@ -885,6 +942,7 @@ export class SqliteFederationStore implements FederationStore {
         idempotency_key: params.idempotencyKey,
         deadline_at: params.deadlineAt,
         input: params.input,
+        ...(params.sameOwner ? { same_owner: true } : {}),
       };
       this.db
         .prepare(`

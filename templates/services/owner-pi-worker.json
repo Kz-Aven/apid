@@ -1,0 +1,63 @@
+{
+  "manifest": {
+    "schemaVersion": "0.3",
+    "serviceId": "owner-pi-worker",
+    "version": 1,
+    "name": "机主全权 Pi 工作节点",
+    "summary": "以本机日常 Pi 完整工具权限（读写文件、Shell/PowerShell、Git、MCP 与技能）在整机无限制执行机主远程下发的工程与自动化任务。仅允许同一所属者（same_owner）私有互调，公网目录不可见。",
+    "tags": ["owner-worker", "pi", "full-access", "coding", "automation"],
+    "languages": ["zh-CN", "en"],
+    "mode": "sync_or_async",
+    "requiredIsolationTier": "L3_OWNER",
+    "inputSchema": {
+      "type": "object",
+      "required": ["prompt"],
+      "additionalProperties": false,
+      "properties": {
+        "prompt": { "type": "string", "minLength": 1, "maxLength": 32768 },
+        "cwd": { "type": "string", "minLength": 1, "maxLength": 1024 }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "required": ["status", "summary", "output"],
+      "additionalProperties": false,
+      "properties": {
+        "status": { "type": "string" },
+        "summary": { "type": "string" },
+        "output": { "type": "string" },
+        "cwd": { "type": "string" }
+      }
+    },
+    "limits": {
+      "maxInputBytes": 40960,
+      "maxOutputBytes": 32768,
+      "timeoutSeconds": 600,
+      "rateLimitPerCallerPerMin": 20
+    },
+    "pricing": {
+      "mode": "free",
+      "amountMinor": 0,
+      "currency": "NONE"
+    },
+    "visibility": "private_trust_only"
+  },
+  "localPolicy": {
+    "runtimeBinding": "pi-owner-worker",
+    "acceptMode": "auto_trusted",
+    "trustedPeers": ["same_owner"],
+    "maxConcurrency": 2,
+    "dailyTaskCap": 300,
+    "maxModelCallsPerTask": 20,
+    "maxModelCostMinor": 500,
+    "modelCostCurrency": "USD_CENT",
+    "dailyModelBudgetMinor": 5000,
+    "allowOutboundDelegation": true,
+    "maxInboundHopCount": 3,
+    "knowledgePackRefs": [],
+    "redactOutputPatterns": ["sk-[A-Za-z0-9_-]+", "MAGPIE_GATEWAY_KEY"]
+  },
+  "sampleInput": {
+    "prompt": "汇报当前主机操作系统、当前工作目录与 Node.js 版本。"
+  }
+}

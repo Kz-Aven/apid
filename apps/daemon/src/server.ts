@@ -101,7 +101,8 @@ export async function startGatewayDaemon(options?: {
     if (binding.runtimeType === "dsh") {
       gateway.registerExecutor(binding.bindingId, new DshRuntimeAdapter(binding.profileDir));
     } else if (binding.runtimeType === "pi") {
-      gateway.registerExecutor(binding.bindingId, new PiRuntimeAdapter(binding.profileDir));
+      const mode = binding.maxIsolationTier === "L3_OWNER" ? "owner_full" : "isolated";
+      gateway.registerExecutor(binding.bindingId, new PiRuntimeAdapter(binding.profileDir, mode));
     } else if (binding.runtimeType === "hermes") {
       gateway.registerExecutor(binding.bindingId, new HermesRuntimeAdapter(binding.profileDir));
     }
